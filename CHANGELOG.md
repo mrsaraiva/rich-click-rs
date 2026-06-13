@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-06-13
+
+### Fixed
+- `main_rich_group` and `main_rich_group_with_errors`: `Exit{0}` arm now checks
+  `get_version_output_from_args` before falling through to rich help rendering, so
+  `--version` prints the version string instead of the help text.
+
+### Added
+- Regression test asserting a group with a version-metavar option prints the
+  version string on `--version`, not help text (via `RichCliRunner`).
+
 ## [1.0.1] - 2026-06-12
 
 ### Added

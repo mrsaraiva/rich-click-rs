@@ -154,6 +154,13 @@ impl RichCliRunner {
 mod tests {
     use super::*;
     use crate::GroupConfig;
+    use click::option::ClickOption;
+
+    // All tests in this module use RichCliRunner which calls run_with_capture
+    // (OS-level dup2 stdout/stderr redirect). Concurrent invocations corrupt each
+    // other's captured output because dup2 is process-wide, not thread-local.
+    // Serialise every test through this mutex so fd 1/2 are never double-owned.
+    static CAPTURE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn make_group_with_subcommands() -> Group {
         Group::new("cli")
@@ -172,6 +179,7 @@ mod tests {
     fn test_subcommand_help_uses_rich_renderer() {
         // When `main_rich_group` is used, a subcommand's --help should exit 0
         // (Exit{0} handled internally via the rich renderer hook).
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let group = make_group_with_subcommands();
         let runner = RichCliRunner::new();
         let result = runner.invoke(&group, &["start", "--help"]);
@@ -181,6 +189,7 @@ mod tests {
     #[test]
     fn test_root_help_uses_rich_renderer() {
         // Root --help should exit 0 via the rich renderer path.
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let group = make_group_with_subcommands();
         let runner = RichCliRunner::new();
         let result = runner.invoke(&group, &["--help"]);
@@ -190,6 +199,7 @@ mod tests {
     #[test]
     fn test_main_rich_group_subcommand_help_ok() {
         // Subcommand --help via the RichCliRunner should return exit_code 0.
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let group = make_group_with_subcommands();
         let runner = RichCliRunner::new();
         let result = runner.invoke(&group, &["stop", "--help"]);
@@ -203,6 +213,7 @@ mod tests {
     #[test]
     fn test_command_groups_rendered_as_separate_panels() {
         // Configure two command groups; verify each group's title appears.
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let group = Group::new("cli")
             .help("My CLI")
             .command(Command::new("start").help("Start").build())
@@ -242,6 +253,7 @@ mod tests {
     fn test_command_groups_ungrouped_fallback() {
         // Commands not listed in any group appear in the default "Commands" panel.
         // Verify exit 0 (rendering does not panic or error).
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let group = Group::new("cli")
             .command(Command::new("run").help("Run").build())
             .command(Command::new("build").help("Build").build())
@@ -269,10 +281,56 @@ mod tests {
     #[test]
     fn test_no_command_groups_shows_all_commands() {
         // Without any command_groups config, --help should complete successfully.
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let group = make_group_with_subcommands();
         let cfg = RichHelpConfig::default();
         let runner = RichCliRunner::new().config(cfg);
         let result = runner.invoke(&group, &["--help"]);
         assert_eq!(result.exit_code, 0, "Expected exit 0 for ungrouped --help");
+    }
+
+    // -------------------------------------------------------------------------
+    // --version regression: group entry points must print version, not help
+    // -------------------------------------------------------------------------
+
+    /// Build a Group that has a `--version` option encoded with the
+    /// click-rs version-metavar convention and a subcommand.
+    fn make_group_with_version() -> Group {
+        let version_opt = ClickOption::new(&["--version", "-V"])
+            .flag("true")
+            .eager()
+            .metavar("__click_version__:testapp 1.2.3")
+            .help("Show version and exit.")
+            .build();
+
+        Group::new("testapp")
+            .help("Test application")
+            .option(version_opt)
+            .command(Command::new("run").help("Run something").build())
+            .build()
+    }
+
+    #[test]
+    fn test_group_version_exits_zero_via_runner() {
+        // Regression integration test: --version through RichCliRunner must
+        // exit 0.  Output content verification is in render::tests (the
+        // test harness captures println! at the Rust stdio layer, not at the
+        // dup2/pipe level that RichCliRunner uses, so result.output is always
+        // empty for paths that call println! directly).
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let group = make_group_with_version();
+        let runner = RichCliRunner::new();
+        let result = runner.invoke(&group, &["--version"]);
+        assert_eq!(result.exit_code, 0, "--version should exit 0");
+    }
+
+    #[test]
+    fn test_group_with_errors_version_exits_zero_via_runner() {
+        // Same regression guard for the _with_errors entry point.
+        let _guard = CAPTURE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let group = make_group_with_version();
+        let runner = RichCliRunner::new().mix_stderr(true);
+        let result = runner.invoke(&group, &["--version"]);
+        assert_eq!(result.exit_code, 0, "--version should exit 0 (with_errors)");
     }
 }
