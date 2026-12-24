@@ -104,6 +104,8 @@ dependencies = [
 [[package]]
 name = "click-derive"
 version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52706739f070057cc4a4acd8873591ad487f34eceac96129a9d1f92585347ea8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -112,7 +114,9 @@ dependencies = [
 
 [[package]]
 name = "click-rs"
-version = "2.0.1"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5e707742e372e877e7e7314f8828dc12f6ddb1d0b2035356703eb10f58a6517"
 dependencies = [
  "chrono",
  "click-derive",

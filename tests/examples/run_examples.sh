@@ -2,7 +2,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PY_SRC="/Volumes/Marcos/Arquivos/dev/mark/Proj/Libs/rich-click"
+PY_SRC="${RICH_CLICK_PY_SRC:-$ROOT/../rich-click}"
+if [ ! -d "$PY_SRC/examples" ]; then
+  echo "Skipping examples parity: PY_SRC=$PY_SRC not found (set RICH_CLICK_PY_SRC)" >&2
+  exit 0
+fi
 PY_DIR="$ROOT/tests/examples/python"
 VENV="$PY_DIR/.venv"
 OUT_DIR="$ROOT/tests/examples/output"

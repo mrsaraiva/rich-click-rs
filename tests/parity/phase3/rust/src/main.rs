@@ -45,6 +45,6 @@ fn main() {
     cfg.commands_table_column_types = vec!["name".to_string(), "help".to_string()];
     cfg.style_options_table_show_lines = true;
     cfg.style_commands_table_show_lines = true;
-    let help = group.get_rich_help_with(&ctx, &cfg);
+    let help = group.get_rich_help_with(&ctx, &cfg).expect("render rich help");
     print!("{}", help);
 }

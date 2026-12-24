@@ -11,7 +11,7 @@ fn main() {
         .option(
             OptionBuilder::new(&["--count"])
                 .help("Number of greetings")
-                .type_any(INT)
+                .type_(INT)
                 .default("1")
                 .show_default()
                 .build(),
@@ -55,7 +55,7 @@ fn main() {
         .option(
             OptionBuilder::new(&["--speed"])
                 .help("Speed")
-                .type_any(INT)
+                .type_(INT)
                 .default("1")
                 .show_default()
                 .build(),
@@ -70,22 +70,22 @@ fn main() {
 
     println!("=== basic ===");
     let ctx = ContextBuilder::new().info_name("cli-basic").build();
-    let help = basic.get_rich_help_with(&ctx, &RichHelpConfig::default());
+    let help = basic.get_rich_help_with(&ctx, &RichHelpConfig::default()).expect("render rich help");
     print!("{}", help);
 
     println!("=== slim-theme ===");
     let ctx = ContextBuilder::new().info_name("cli-basic").build();
     let cfg = RichHelpConfig::builder().theme("slim").build();
-    let help = basic.get_rich_help_with(&ctx, &cfg);
+    let help = basic.get_rich_help_with(&ctx, &cfg).expect("render rich help");
     print!("{}", help);
 
     println!("=== metadata ===");
     let ctx = ContextBuilder::new().info_name("cli-meta").build();
-    let help = meta.get_rich_help_with(&ctx, &RichHelpConfig::default());
+    let help = meta.get_rich_help_with(&ctx, &RichHelpConfig::default()).expect("render rich help");
     print!("{}", help);
 
     println!("=== group-alias ===");
     let ctx = ContextBuilder::new().info_name("group").build();
-    let help = group.get_rich_help_with(&ctx, &RichHelpConfig::default());
+    let help = group.get_rich_help_with(&ctx, &RichHelpConfig::default()).expect("render rich help");
     print!("{}", help);
 }

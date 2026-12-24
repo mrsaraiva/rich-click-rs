@@ -10,7 +10,7 @@ fn main() {
         .option(
             OptionBuilder::new(&["--count"])
                 .help("Number of greetings")
-                .type_any(INT)
+                .type_(INT)
                 .default("1")
                 .show_default()
                 .build(),
@@ -46,7 +46,7 @@ fn main() {
     let ctx = ContextBuilder::new().info_name("cli-markdown").build();
     let mut cfg = RichHelpConfig::default();
     cfg.text_markup = TextMarkup::Markdown;
-    let help = markdown.get_rich_help_with(&ctx, &cfg);
+    let help = markdown.get_rich_help_with(&ctx, &cfg).expect("render rich help");
     print!("{}", help);
 
     println!("=== markup ===");
@@ -54,7 +54,7 @@ fn main() {
     let mut cfg = RichHelpConfig::default();
     cfg.text_markup = TextMarkup::Rich;
     cfg.text_emojis = Some(false);
-    let help = markup.get_rich_help_with(&ctx, &cfg);
+    let help = markup.get_rich_help_with(&ctx, &cfg).expect("render rich help");
     print!("{}", help);
 
     println!("=== width ===");
@@ -62,13 +62,13 @@ fn main() {
     let mut cfg = RichHelpConfig::default();
     cfg.width = Some(40);
     cfg.max_width = Some(40);
-    let help = width.get_rich_help_with(&ctx, &cfg);
+    let help = width.get_rich_help_with(&ctx, &cfg).expect("render rich help");
     print!("{}", help);
 
     println!("=== aliases ===");
     let ctx = ContextBuilder::new().info_name("cli-alias").build();
     let mut cfg = RichHelpConfig::default();
     cfg.helptext_show_aliases = false;
-    let help = alias.get_rich_help_with(&ctx, &cfg);
+    let help = alias.get_rich_help_with(&ctx, &cfg).expect("render rich help");
     print!("{}", help);
 }
