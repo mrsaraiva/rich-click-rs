@@ -1,13 +1,18 @@
-use std::any::Any;
 use std::sync::Arc;
 
 use click::command::Command;
 use click::context::Context;
 use click::error::ClickError;
-use click::group::{CommandLike, Group};
+use click::group::{
+    CommandLike, CommandNodeKind, CommandRegistration, CommandSnapshotMetadata, GraphParameterKind,
+};
+use click::parameter::Parameter;
 use click::testing::{CliRunner, InvokeResult};
+use click::ClickValue;
 
-use crate::{main_rich_command_with_errors, main_rich_group_with_errors, RichHelpConfig};
+use crate::{
+    main_rich_command_collection_with_errors, main_rich_command_with_errors, RichHelpConfig,
+};
 
 struct RichCommandLike<'a> {
     inner: &'a dyn CommandLike,
@@ -19,6 +24,34 @@ impl CommandLike for RichCommandLike<'_> {
         self.inner.name()
     }
 
+    fn definition_identity(&self) -> [u8; 16] {
+        self.inner.definition_identity()
+    }
+
+    fn declared_parameters(&self) -> Vec<(&dyn Parameter, GraphParameterKind)> {
+        self.inner.declared_parameters()
+    }
+
+    fn declared_registrations(&self) -> Vec<CommandRegistration<'_>> {
+        self.inner.declared_registrations()
+    }
+
+    fn command_kind(&self) -> CommandNodeKind {
+        self.inner.command_kind()
+    }
+
+    fn help_text(&self) -> Option<&str> {
+        self.inner.help_text()
+    }
+
+    fn snapshot_metadata(&self) -> CommandSnapshotMetadata {
+        self.inner.snapshot_metadata()
+    }
+
+    fn declared_command(&self) -> &Command {
+        self.inner.declared_command()
+    }
+
     fn make_context(
         &self,
         info_name: &str,
@@ -28,17 +61,18 @@ impl CommandLike for RichCommandLike<'_> {
         self.inner.make_context(info_name, args, parent)
     }
 
-    fn invoke(&self, ctx: &Context) -> Result<(), ClickError> {
+    fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue, ClickError> {
         self.inner.invoke(ctx)
     }
 
     fn main(&self, args: Vec<String>) -> Result<(), ClickError> {
-        if let Some(command) = self.inner.as_any().downcast_ref::<Command>() {
-            main_rich_command_with_errors(command, args, &self.config)
-        } else if let Some(group) = self.inner.as_any().downcast_ref::<Group>() {
-            main_rich_group_with_errors(group, args, &self.config)
-        } else {
-            self.inner.main(args)
+        match self.inner.command_kind() {
+            CommandNodeKind::Command => {
+                main_rich_command_with_errors(self.inner.declared_command(), args, &self.config)
+            }
+            CommandNodeKind::Group | CommandNodeKind::Collection => {
+                main_rich_command_collection_with_errors(self.inner, args, &self.config)
+            }
         }
     }
 
@@ -56,10 +90,6 @@ impl CommandLike for RichCommandLike<'_> {
 
     fn get_usage(&self, ctx: &Context) -> String {
         self.inner.get_usage(ctx)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self.inner.as_any()
     }
 }
 
@@ -155,6 +185,7 @@ mod tests {
     use super::*;
     use crate::GroupConfig;
     use click::option::ClickOption;
+    use click::Group;
 
     // All tests in this module use RichCliRunner which calls run_with_capture
     // (OS-level dup2 stdout/stderr redirect). Concurrent invocations corrupt each
@@ -260,15 +291,17 @@ mod tests {
             .command(Command::new("extra").help("Extra command").build())
             .build();
 
-        let mut cfg = RichHelpConfig::default();
-        cfg.command_groups = vec![GroupConfig {
-            name: "Main".to_string(),
-            items: vec!["run".to_string(), "build".to_string()],
-            help: None,
-            inline_help_in_title: None,
-            title_style: None,
-            help_style: None,
-        }];
+        let cfg = RichHelpConfig {
+            command_groups: vec![GroupConfig {
+                name: "Main".to_string(),
+                items: vec!["run".to_string(), "build".to_string()],
+                help: None,
+                inline_help_in_title: None,
+                title_style: None,
+                help_style: None,
+            }],
+            ..RichHelpConfig::default()
+        };
 
         let runner = RichCliRunner::new().config(cfg);
         let result = runner.invoke(&group, &["--help"]);

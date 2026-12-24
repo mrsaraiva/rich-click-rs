@@ -5,20 +5,20 @@ use click::option::OptionBuilder;
 use click::types::PathType;
 use rich_click_rs::{GroupConfig, RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let sync = Command::new("sync")
         .help("Synchronise all your files between two places.")
         .option(
             OptionBuilder::new(&["--input", "-i"])
                 .required()
                 .help("Input path")
-                .type_any(PathType::new())
+                .type_(PathType::new())
                 .build(),
         )
         .option(
             OptionBuilder::new(&["--output", "-o"])
                 .help("Output path")
-                .type_any(PathType::new())
+                .type_(PathType::new())
                 .build(),
         )
         .option(
@@ -35,7 +35,7 @@ fn main() {
         )
         .callback(|_ctx| {
             println!("Syncing");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -49,7 +49,7 @@ fn main() {
         )
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -57,7 +57,7 @@ fn main() {
         .help("Authenticate the app.")
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -65,7 +65,7 @@ fn main() {
         .help("Set up the configuration.")
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -108,15 +108,17 @@ specific subcommands.",
         )
         .option(version_opt)
         .help_option(help_opt)
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .command(sync)
         .command(download)
         .command(auth)
         .command(config_cmd)
         .build();
 
-    let mut cfg = RichHelpConfig::default();
-    cfg.theme = Some("magenta2-modern".to_string());
+    let mut cfg = RichHelpConfig {
+        theme: Some("magenta2-modern".to_string()),
+        ..RichHelpConfig::default()
+    };
     let _ = cfg.apply_theme_name("magenta2-modern");
     cfg.option_groups = vec![
         GroupConfig {
@@ -160,5 +162,6 @@ specific subcommands.",
     ];
 
     let ctx = ContextBuilder::new().info_name("03_groups_sorting").build();
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
 }

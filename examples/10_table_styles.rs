@@ -3,11 +3,11 @@ use click::context::ContextBuilder;
 use click::group::Group;
 use click::option::OptionBuilder;
 use click::types::PathType;
-use rich_click_rs::{RichHelp, RichHelpConfig};
+use rich_click_rs::{RichHelp, RichHelpConfig, TableConfig};
 use rich_rs::r#box::{DOUBLE, SIMPLE};
 use rich_rs::Style;
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let sync = Command::new("sync")
         .help(
             "Synchronise all your files between two places.\n\
@@ -30,13 +30,13 @@ Pellentesque tristique tempus augue at convallis.",
             OptionBuilder::new(&["--input", "-i"])
                 .required()
                 .help("Input path")
-                .type_any(PathType::new())
+                .type_(PathType::new())
                 .build(),
         )
         .option(
             OptionBuilder::new(&["--output", "-o"])
                 .help("Output path")
-                .type_any(PathType::new())
+                .type_(PathType::new())
                 .build(),
         )
         .option(OptionBuilder::new(&["--all"]).flag("true").help("Sync all the things?").build())
@@ -48,7 +48,7 @@ Pellentesque tristique tempus augue at convallis.",
         )
         .callback(|_ctx| {
             println!("Syncing");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -72,7 +72,7 @@ Morbi rhoncus sapien luctus, ultrices urna vel, convallis tortor.",
         )
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -90,7 +90,7 @@ Aliquam non malesuada urna, a faucibus risus.",
         )
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -107,7 +107,7 @@ Aliquam euismod nisi massa, nec placerat ante euismod quis.",
         )
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -172,30 +172,47 @@ Pellentesque sollicitudin quam ac felis congue, ac congue enim tempor.",
                 .build(),
         )
         .option(version_opt)
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .command(sync)
         .command(download)
         .command(auth)
         .command(config_cmd)
         .build();
 
-    let mut cfg = RichHelpConfig::default();
-    cfg.table_options.leading = 1;
-    cfg.table_options.box_type = Some(SIMPLE);
-    cfg.table_options.padding = (1, 1);
-    cfg.table_options.row_styles = vec![Style::parse("bold").unwrap_or_default(), Style::default()];
-
-    cfg.table_commands.show_lines = true;
-    cfg.table_commands.pad_edge = true;
-    cfg.table_commands.box_type = Some(DOUBLE);
-    cfg.table_commands.border_style = Style::parse("red").unwrap_or_default();
-    cfg.table_commands.row_styles = vec![
-        Style::parse("magenta").unwrap_or_default(),
-        Style::parse("yellow").unwrap_or_default(),
-        Style::parse("cyan").unwrap_or_default(),
-        Style::parse("green").unwrap_or_default(),
-    ];
+    let cfg = RichHelpConfig {
+        table_options: TableConfig {
+            leading: 1,
+            box_type: Some(SIMPLE),
+            padding: (1, 1),
+            row_styles: vec![parse_style("bold")?, Style::default()],
+            ..TableConfig::default()
+        },
+        table_commands: TableConfig {
+            show_lines: true,
+            pad_edge: true,
+            box_type: Some(DOUBLE),
+            border_style: parse_style("red")?,
+            row_styles: vec![
+                parse_style("magenta")?,
+                parse_style("yellow")?,
+                parse_style("cyan")?,
+                parse_style("green")?,
+            ],
+            ..TableConfig::default()
+        },
+        ..RichHelpConfig::default()
+    };
 
     let ctx = ContextBuilder::new().info_name("10_table_styles").build();
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
+}
+
+fn parse_style(value: &str) -> std::io::Result<Style> {
+    Style::parse(value).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid style literal: {value}"),
+        )
+    })
 }

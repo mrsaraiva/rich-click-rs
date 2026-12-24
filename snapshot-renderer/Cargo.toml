@@ -1,0 +1,14 @@
+[package]
+name = "rich-click-snapshot-renderer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Process-independent Rich Click rendering from canonical Click snapshots"
+license = "MIT"
+publish = false
+
+[dependencies]
+rich-rs = "1.5.0"
+
+[lints.rust]
+unsafe_code = "forbid"

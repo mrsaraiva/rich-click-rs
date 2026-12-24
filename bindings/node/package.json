@@ -1,0 +1,38 @@
+{
+  "name": "@rich-click-rs/native",
+  "version": "0.1.0",
+  "description": "Node-API snapshot renderer binding for rich-click-rs",
+  "license": "MIT",
+  "private": false,
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "binding.gyp",
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE",
+    "examples/",
+    "scripts/",
+    "src/",
+    "include/rich_click.h"
+  ],
+  "engines": { "node": ">=22.14.0" },
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "scripts": {
+    "install": "node scripts/install.js",
+    "build": "node-gyp rebuild --release",
+    "test": "RICH_CLICK_RS_NATIVE_TEST=1 node --expose-gc --test test/*.test.js",
+    "demo": "node examples/demo.js",
+    "typecheck": "tsc -p test/types/tsconfig.json",
+    "package:check": "node scripts/package-check.mjs",
+    "consumer:check": "node scripts/extracted-consumer.mjs"
+  },
+  "dependencies": { "node-addon-api": "8.9.2" },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "node-gyp": "13.0.1",
+    "typescript": "7.0.2"
+  }
+}

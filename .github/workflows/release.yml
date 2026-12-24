@@ -10,33 +10,117 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: rich-click-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: mrsaraiva/click-rs
+          ref: v2.0.0
+          path: click-rs
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - name: Cache cargo
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+            rich-click-rs/target
+            rich-click-rs/ffi/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rich-click-rs/**/Cargo.lock') }}
       - name: Tests
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo test
+        run: |
+          cargo test --manifest-path rich-click-rs/Cargo.toml --locked
+          cargo test --manifest-path rich-click-rs/snapshot-renderer/Cargo.toml --locked
+          cargo test --manifest-path rich-click-rs/ffi/Cargo.toml --locked
+          cargo clippy --manifest-path rich-click-rs/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path rich-click-rs/snapshot-renderer/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path rich-click-rs/ffi/Cargo.toml --all-targets -- -D warnings
+
+  ffi-build:
+    name: ffi (${{ matrix.target }})
+    needs: [test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu,  os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin,      os: macos-15 }
+          - { target: x86_64-pc-windows-msvc,    os: windows-2022 }
+          - { target: aarch64-pc-windows-msvc,   os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rich-click-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: mrsaraiva/click-rs
+          ref: v2.0.0
+          path: click-rs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build static + shared libraries
+        run: cargo build --release --locked --manifest-path rich-click-rs/ffi/Cargo.toml --target ${{ matrix.target }}
+      - name: Package rich-click-ffi tarball
+        id: pkg
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="rich-click-ffi-${version}-${{ matrix.target }}"
+          out="rich-click-rs/ffi/target/${{ matrix.target }}/release"
+          mkdir -p "pkg/${name}/include" "pkg/${name}/lib"
+          cp rich-click-rs/ffi/include/rich_click.h "pkg/${name}/include/"
+          if [ -f rich-click-rs/ffi/include/rich_click.hpp ]; then
+            cp rich-click-rs/ffi/include/rich_click.hpp "pkg/${name}/include/"
+          fi
+          for f in librich_click_ffi.a librich_click_ffi.so librich_click_ffi.dylib \
+                   rich_click_ffi.lib rich_click_ffi.dll rich_click_ffi.dll.lib; do
+            if [ -f "${out}/${f}" ]; then cp "${out}/${f}" "pkg/${name}/lib/"; fi
+          done
+          find "pkg/${name}/lib" -maxdepth 1 -type f -print -quit | grep -q .
+          cp rich-click-rs/LICENSE "pkg/${name}/" 2>/dev/null || true
+          tar -C pkg -czf "${name}.tar.gz" "${name}"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          tar -tzf "${name}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffi-${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.name }}.tar.gz
+          if-no-files-found: error
 
   parity:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: rich-click-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: mrsaraiva/click-rs
+          ref: v2.0.0
+          path: click-rs
       - uses: dtolnay/rust-toolchain@stable
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Install Python dependencies
+        working-directory: rich-click-rs
         run: python3 -m pip install --upgrade pip && python3 -m pip install -r tests/parity/requirements.txt
       - name: Parity tests
+        working-directory: rich-click-rs
         env:
           CARGO_INCREMENTAL: "0"
         run: |
@@ -47,12 +131,20 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: rich-click-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: mrsaraiva/click-rs
+          ref: v2.0.0
+          path: click-rs
       - uses: dtolnay/rust-toolchain@stable
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Examples parity
+        working-directory: rich-click-rs
         env:
           CARGO_INCREMENTAL: "0"
         run: |
@@ -61,10 +153,23 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
+    outputs:
+      can_publish: ${{ steps.check.outputs.can_publish }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Check crates.io publish readiness
+        id: check
+        run: |
+          set -euo pipefail
+          if grep -q 'path = "../click-rs"' Cargo.toml; then
+            echo "can_publish=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.toml uses path dep for click-rs; publish click-derive & click-rs first, switch to registry dep, then publish rich-click-rs"
+          else
+            echo "can_publish=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Package (dry run)
+        if: steps.check.outputs.can_publish == 'true'
         env:
           CARGO_INCREMENTAL: "0"
         run: cargo package
@@ -97,28 +202,43 @@ jobs:
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Skip publish (version exists)
-        if: steps.version_check.outputs.exists == 'true'
-        run: echo "crate version already published; skipping cargo publish"
+      - name: Skip publish (version exists or awaiting upstream crates.io publish)
+        if: steps.version_check.outputs.exists == 'true' || needs.package.outputs.can_publish != 'true'
+        run: echo "skipping cargo publish (exists=${{ steps.version_check.outputs.exists }}, can_publish=${{ needs.package.outputs.can_publish }})"
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
-        if: steps.version_check.outputs.exists != 'true'
+        if: steps.version_check.outputs.exists != 'true' && needs.package.outputs.can_publish == 'true'
       - name: Publish to crates.io
         env:
           CARGO_INCREMENTAL: "0"
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked
-        if: steps.version_check.outputs.exists != 'true'
+        if: steps.version_check.outputs.exists != 'true' && needs.package.outputs.can_publish == 'true'
 
   create-release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: [test, package, publish]
+    needs: [test, package, ffi-build]
     steps:
       - uses: actions/checkout@v4
+      - name: Download FFI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ffi-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

@@ -1,0 +1,31 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RichClickRs", "src/RichClickRs/RichClickRs.csproj", "{AC7CA2C3-2078-4AA2-9E93-631DB68BA709}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RichClickRs.Tests", "tests/RichClickRs.Tests/RichClickRs.Tests.csproj", "{B3D05318-DAA9-4D94-AEBA-C1AEF9147451}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RichClickRs.Demo", "examples/RichClickRs.Demo/RichClickRs.Demo.csproj", "{D3489D38-63DC-4E8A-A246-D84E86D8BA1F}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{AC7CA2C3-2078-4AA2-9E93-631DB68BA709}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{AC7CA2C3-2078-4AA2-9E93-631DB68BA709}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{AC7CA2C3-2078-4AA2-9E93-631DB68BA709}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{AC7CA2C3-2078-4AA2-9E93-631DB68BA709}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B3D05318-DAA9-4D94-AEBA-C1AEF9147451}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B3D05318-DAA9-4D94-AEBA-C1AEF9147451}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B3D05318-DAA9-4D94-AEBA-C1AEF9147451}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B3D05318-DAA9-4D94-AEBA-C1AEF9147451}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D3489D38-63DC-4E8A-A246-D84E86D8BA1F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D3489D38-63DC-4E8A-A246-D84E86D8BA1F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D3489D38-63DC-4E8A-A246-D84E86D8BA1F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D3489D38-63DC-4E8A-A246-D84E86D8BA1F}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
+

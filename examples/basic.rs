@@ -1,7 +1,7 @@
 use click::{Command, ContextBuilder, OptionBuilder};
 use rich_click_rs::{RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cmd = Command::new("demo")
         .help("A demo CLI")
         .option(
@@ -12,6 +12,7 @@ fn main() {
         .build();
 
     let ctx = ContextBuilder::new().info_name("demo").build();
-    let help = cmd.get_rich_help_with(&ctx, &RichHelpConfig::default());
+    let help = cmd.get_rich_help_with(&ctx, &RichHelpConfig::default())?;
     println!("{}", help);
+    Ok(())
 }

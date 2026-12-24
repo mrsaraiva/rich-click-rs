@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>RichClickRs</AssemblyName>
+    <RootNamespace>RichClickRs</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>RichClickRs.Native</PackageId>
+    <Title>rich-click-rs native renderer bindings for .NET</Title>
+    <Description>Safe .NET 10 bindings for deterministic rich-click-rs snapshot rendering.</Description>
+    <PackageTags>cli;click;rich;native;ffi</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/mrsaraiva/rich-click-rs</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../../../LICENSE" Pack="true" PackagePath="" />
+    <InternalsVisibleTo Include="RichClickRs.Tests" />
+  </ItemGroup>
+</Project>
+

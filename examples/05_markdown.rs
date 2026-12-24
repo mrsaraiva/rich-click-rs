@@ -4,7 +4,7 @@ use click::option::OptionBuilder;
 use click::types::PathType;
 use rich_click_rs::{RichHelp, RichHelpConfig, TextMarkup};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cli = Command::new("05_markdown")
         .help(
             "My amazing tool does _**all the things**_.\n\n\
@@ -16,7 +16,7 @@ This is a `minimal example` based on documentation from the [_click_ package](ht
         .option(
             OptionBuilder::new(&["--input"])
                 .help("Input **file**. _[default: a custom default]_")
-                .type_any(PathType::new())
+                .type_(PathType::new())
                 .build(),
         )
         .option(
@@ -38,11 +38,14 @@ This is a `minimal example` based on documentation from the [_click_ package](ht
                 .help("# Enable `debug mode`")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .build();
 
     let ctx = ContextBuilder::new().info_name("05_markdown").build();
-    let mut cfg = RichHelpConfig::default();
-    cfg.text_markup = TextMarkup::Markdown;
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    let cfg = RichHelpConfig {
+        text_markup: TextMarkup::Markdown,
+        ..RichHelpConfig::default()
+    };
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
 }

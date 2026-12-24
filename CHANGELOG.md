@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-23
+
+### Added
+- `rich-click-snapshot-renderer` and `rich-click-ffi` standalone C ABI with
+  generated `ffi/include/rich_click.h`, typed config descriptors, and
+  multi-language bindings.
+- End-to-end test `decodes_and_renders_live_click_rs_extended_snapshots`
+  verifying live `click-rs` command snapshots, root/subcommand help bundles,
+  and subcommand error bundles.
+- Prebuilt C/C++ FFI release tarballs (`rich-click-ffi-<version>-<target>.tar.gz`)
+  and `SHA256SUMS` in `.github/workflows/release.yml`.
+
+### Fixed
+- Aligned `snapshot-renderer/src/decode.rs` with `click-rs`'s extended CSB 1.0
+  format (`RECORD_COMMAND_TREE` fields `1..=9`, `RECORD_COMMAND_NODE` fields
+  `1..=23` including optional `name`, `help`, `epilog`, `short_help`,
+  `options_metavar`, `add_help_option`, etc., `RECORD_PARAMETER` extended
+  fields `1..=37` with `RECORD_TYPE_DESCRIPTOR` and `RECORD_OPTION_SPELLING`,
+  `RECORD_REGISTRATION` fields `1..=6`, `RECORD_HELP_BUNDLE`, and
+  `RECORD_ERROR_BUNDLE`) while preserving backward compatibility with legacy
+  minimal fixtures.
+- Unified `rich-rs` dependency to registry `1.5.0` across root,
+  `snapshot-renderer`, and `ffi`, eliminating duplicate `rich-rs` versions in
+  `ffi/Cargo.lock` so `--locked` passes cleanly.
+- Fixed clippy lints in `ffi/src/selected_renderer_v1.rs`.
+
+### Changed
+- Bumped `click-rs` dependency to `2.0.0` and crate version to `2.0.0`.
+
 ## [1.0.2] - 2026-06-13
 
 ### Fixed

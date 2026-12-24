@@ -4,7 +4,7 @@ use click::option::OptionBuilder;
 use click::types::PathType;
 use rich_click_rs::{RichHelp, RichHelpConfig, TextMarkup};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cli = Command::new("04_rich_markup")
         .help(
             "My amazing tool does [black on blue]all the things[/].\n\n\
@@ -16,7 +16,7 @@ specific group subcommands.[/]",
         .option(
             OptionBuilder::new(&["--input"])
                 .help(r"Input [magenta bold]file[/]. [dim]\[default: a custom default][/]")
-                .type_any(PathType::new())
+                .type_(PathType::new())
                 .build(),
         )
         .option(
@@ -38,12 +38,15 @@ specific group subcommands.[/]",
                 .help("Enable :point_right: [yellow]debug mode[/] :point_left:")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .build();
 
     let ctx = ContextBuilder::new().info_name("04_rich_markup").build();
-    let mut cfg = RichHelpConfig::default();
-    cfg.text_markup = TextMarkup::Rich;
-    cfg.text_emojis = Some(true);
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    let cfg = RichHelpConfig {
+        text_markup: TextMarkup::Rich,
+        text_emojis: Some(true),
+        ..RichHelpConfig::default()
+    };
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
 }

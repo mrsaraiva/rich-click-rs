@@ -1,28 +1,33 @@
 use std::io;
+use std::io::Write as _;
 use std::sync::Arc;
 
 use click::argument::Argument;
 use click::command::Command;
-use click::context::{
-    get_current_context, pop_context, push_context, Context, ContextBuilder, HelpRenderer,
-};
+use click::context::{enter_context, get_current_context, Context, ContextBuilder, HelpRenderer};
 use click::error::ClickError;
-use click::group::{CommandLike, Group};
+use click::group::{CommandLike, CommandNodeKind, Group};
 use click::parameter::Parameter;
+use rich_rs::group::Group as RenderGroup;
 use rich_rs::markdown::Markdown;
 use rich_rs::r#box::HORIZONTALS;
 use rich_rs::{
-    Column, Console, ConsoleOptions, Padding, PaddingDimensions, Panel, Row, Style, Table, Text,
+    ColorSystem, Column, Console, ConsoleOptions, Padding, PaddingDimensions, Panel, Row, Style,
+    Table, Text,
 };
 
 use crate::config::{PanelConfig, RichHelpConfig, TableConfig, TextMarkup};
+use crate::generated_config::RichClickResolvedConfig;
 
 const VERSION_METAVAR_PREFIX: &str = "__click_version__:";
+const MAX_RENDER_TEXT_BYTES: usize = 65_535;
 
 /// Rich help renderer.
 #[derive(Debug, Clone)]
 pub struct RichHelpRenderer {
     config: RichHelpConfig,
+    explicit_console_defaults: bool,
+    resolved_config: Option<RichClickResolvedConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,33 +35,259 @@ struct CommandEntry {
     name: String,
     help: String,
     aliases: Vec<String>,
+    alias_appendix: Option<String>,
+    deprecated: Option<String>,
+}
+
+type RulePanel = (String, Table, Option<String>, Style, Option<Style>, bool);
+
+#[derive(Clone, Copy)]
+enum TableKind {
+    Options,
+    Commands,
+    Arguments,
 }
 
 impl RichHelpRenderer {
     pub fn new(config: RichHelpConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            explicit_console_defaults: false,
+            resolved_config: None,
+        }
+    }
+
+    /// Build the legacy Rust live-object renderer from generated configuration.
+    ///
+    /// The resolved value is copied into private renderer state once and config
+    /// defaults do not consult the environment. This bridge is not the snapshot
+    /// ABI renderer: terminal capabilities still come from the legacy Rust
+    /// renderer path. Foreign bindings use the bounded snapshot renderer.
+    pub fn from_resolved(config: &RichClickResolvedConfig) -> Self {
+        Self {
+            config: config.to_legacy_config(),
+            explicit_console_defaults: true,
+            resolved_config: Some(config.clone()),
+        }
     }
 
     pub fn config(&self) -> &RichHelpConfig {
         &self.config
     }
 
-    pub fn render_command_help(&self, command: &Command, ctx: &Context) -> String {
+    pub fn render_command_help(&self, command: &Command, ctx: &Context) -> io::Result<String> {
+        self.validate_config_text()?;
+        self.validate_text(&ctx.command_path())?;
+        self.validate_command_text(command)?;
         let mut console = self.create_capture_console();
-        let _ = self.render_command_help_into(&mut console, command, ctx);
-        console.get_captured()
+        self.render_command_help_into(&mut console, command, ctx)?;
+        String::from_utf8(console.get_captured_bytes().to_vec())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
-    pub fn render_group_help(&self, group: &Group, ctx: &Context) -> String {
-        let mut console = self.create_capture_console();
-        let _ = self.render_group_help_into(&mut console, group, ctx);
-        console.get_captured()
+    pub fn render_group_help(&self, group: &Group, ctx: &Context) -> io::Result<String> {
+        self.render_command_like_help(group, ctx)
     }
 
-    pub fn render_error(&self, error: &ClickError) -> String {
+    /// Render any Click declaration without erasing collection registrations.
+    pub fn render_command_like_help(
+        &self,
+        command: &dyn CommandLike,
+        ctx: &Context,
+    ) -> io::Result<String> {
+        if command.command_kind() == CommandNodeKind::Command {
+            return self.render_command_help(command.declared_command(), ctx);
+        }
+        self.validate_config_text()?;
+        self.validate_text(&ctx.command_path())?;
+        self.validate_command_text(command.declared_command())?;
+        for registration in command.declared_registrations() {
+            self.validate_text(registration.name)?;
+            self.validate_text(registration.command.name().unwrap_or_default())?;
+            self.validate_command_text(registration.command.declared_command())?;
+        }
         let mut console = self.create_capture_console();
-        let _ = self.render_error_into(&mut console, error);
-        console.get_captured()
+        self.render_command_collection_help_into(&mut console, command, ctx)?;
+        String::from_utf8(console.get_captured_bytes().to_vec())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn render_error(&self, error: &ClickError) -> io::Result<String> {
+        let source = if self.explicit_console_defaults {
+            None
+        } else {
+            self.param_source_for_error(error)
+        };
+        self.render_error_with_parameter_source(error, source.as_deref())
+    }
+
+    /// Render an error with an explicitly projected, presentation-safe
+    /// parameter source. Canonical callers use this instead of Click TLS.
+    pub fn render_error_with_parameter_source(
+        &self,
+        error: &ClickError,
+        parameter_source: Option<&str>,
+    ) -> io::Result<String> {
+        self.validate_config_text()?;
+        self.validate_text(&error.format_full())?;
+        if let Some(source) = parameter_source {
+            self.validate_text(source)?;
+        }
+        let mut console = self.create_capture_console();
+        self.render_error_into(&mut console, error, parameter_source)?;
+        String::from_utf8(console.get_captured_bytes().to_vec())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn validate_command_text(&self, command: &Command) -> io::Result<()> {
+        for value in [
+            command.name.as_deref(),
+            command.deprecated.as_deref(),
+            self.config.header_text.as_deref(),
+            self.config.footer_text.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.validate_text(value)?;
+        }
+        for value in [command.help.as_deref(), command.epilog.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            self.validate_render_content(value)?;
+        }
+        for option in &command.options {
+            for value in option.long.iter().chain(option.short.iter()) {
+                self.validate_text(value)?;
+            }
+            if let Some(help) = option.help() {
+                self.validate_render_content(help)?;
+            }
+            if let Some(default) = option.default.as_deref() {
+                self.validate_text(default)?;
+            }
+            if let Some(metavar) = option.get_metavar() {
+                self.validate_text(&metavar)?;
+            }
+            if let Some(prompt) = option.prompt.as_deref() {
+                self.validate_text(prompt)?;
+            }
+            if let Some(environment) = option.envvar() {
+                for name in environment {
+                    self.validate_text(name)?;
+                }
+            }
+        }
+        for argument in &command.arguments {
+            self.validate_text(argument.name())?;
+            if let Some(help) = argument.help() {
+                self.validate_render_content(help)?;
+            }
+            if let Some(metavar) = argument.get_metavar() {
+                self.validate_text(&metavar)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_config_text(&self) -> io::Result<()> {
+        for value in [
+            self.config.panel_inline_help_delimiter.as_str(),
+            self.config.panel_title_string.as_str(),
+            self.config.deprecated_string.as_str(),
+            self.config.deprecated_with_reason_string.as_str(),
+            self.config.default_string.as_str(),
+            self.config.envvar_string.as_str(),
+            self.config.required_short_string.as_str(),
+            self.config.required_long_string.as_str(),
+            self.config.range_string.as_str(),
+            self.config.append_metavars_help_string.as_str(),
+            self.config.append_range_help_string.as_str(),
+            self.config.helptext_aliases_string.as_str(),
+            self.config.arguments_panel_title.as_str(),
+            self.config.options_panel_title.as_str(),
+            self.config.commands_panel_title.as_str(),
+            self.config.errors_panel_title.as_str(),
+            self.config.delimiter_comma.as_str(),
+            self.config.delimiter_slash.as_str(),
+            self.config.aborted_text.as_str(),
+            self.config.errors_param_source_format.as_str(),
+            self.config.prompt_string.as_str(),
+            self.config.prompt_confirm_string.as_str(),
+            self.config.prompt_hidden_string.as_str(),
+            self.config.prompt_confirm_hidden_string.as_str(),
+        ] {
+            validate_literal(value)?;
+        }
+        for value in [
+            self.config.header_text.as_deref(),
+            self.config.footer_text.as_deref(),
+            self.config.errors_suggestion.as_deref(),
+            self.config.errors_epilogue.as_deref(),
+            self.config.text_paragraph_linebreaks.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_literal(value)?;
+        }
+        for group in self
+            .config
+            .option_groups
+            .iter()
+            .chain(self.config.command_groups.iter())
+        {
+            validate_literal(&group.name)?;
+            if let Some(help) = &group.help {
+                validate_literal(help)?;
+            }
+            for item in &group.items {
+                validate_literal(item)?;
+            }
+        }
+        for template in [
+            self.config.panel_title_string.as_str(),
+            self.config.deprecated_with_reason_string.as_str(),
+            self.config.default_string.as_str(),
+            self.config.envvar_string.as_str(),
+            self.config.range_string.as_str(),
+            self.config.append_metavars_help_string.as_str(),
+            self.config.append_range_help_string.as_str(),
+            self.config.helptext_aliases_string.as_str(),
+            self.config.errors_param_source_format.as_str(),
+        ] {
+            if template.match_indices("{}").count() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "renderer template must contain exactly one '{}' token",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_text(&self, value: &str) -> io::Result<()> {
+        if value.len() > MAX_RENDER_TEXT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "render text exceeds 65535 UTF-8 bytes",
+            ));
+        }
+        validate_controls(value, self.config.text_markup == TextMarkup::Ansi)
+    }
+
+    fn validate_render_content(&self, value: &str) -> io::Result<()> {
+        self.validate_text(value)?;
+        if self.config.text_markup == TextMarkup::Rich {
+            Text::from_markup(value, self.config.text_emojis.unwrap_or(true)).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Rich markup: {error}"),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn render_command_help_into<W: io::Write>(
@@ -65,6 +296,7 @@ impl RichHelpRenderer {
         command: &Command,
         ctx: &Context,
     ) -> io::Result<()> {
+        self.render_header(console)?;
         let usage = command.get_usage(ctx);
         let usage_text = self.render_usage_text(&usage);
         self.print_with_padding(
@@ -93,29 +325,18 @@ impl RichHelpRenderer {
                 Vec::new()
             };
             self.render_slim_sections(console, &arguments, &options, &[])?;
-            if let Some(epilog) = command.epilog.as_deref() {
-                if !epilog.is_empty() {
-                    console.print_text("")?;
-                    console.print(
-                        &Text::styled(epilog, self.config.style_helptext),
-                        None,
-                        None,
-                        None,
-                        false,
-                        "\n",
-                    )?;
-                }
-            }
+            self.render_epilog(console, command.epilog.as_deref())?;
+            self.render_footer(console)?;
             return Ok(());
         }
 
         let mut sections_printed = false;
 
-        if self.config.show_arguments.unwrap_or(false) {
-            if command.arguments.iter().any(|arg| !arg.hidden()) {
-                self.print_section_spacing(console, &mut sections_printed)?;
-                self.print_argument_panel(console, &command.arguments)?;
-            }
+        if self.config.show_arguments.unwrap_or(false)
+            && command.arguments.iter().any(|arg| !arg.hidden())
+        {
+            self.print_section_spacing(console, &mut sections_printed)?;
+            self.print_argument_panel(console, &command.arguments)?;
         }
 
         let options = self.collect_options(command, ctx);
@@ -124,30 +345,21 @@ impl RichHelpRenderer {
             self.print_option_panels(console, &options)?;
         }
 
-        if let Some(epilog) = command.epilog.as_deref() {
-            if !epilog.is_empty() {
-                console.print_text("")?;
-                console.print(
-                    &Text::styled(epilog, self.config.style_helptext),
-                    None,
-                    None,
-                    None,
-                    false,
-                    "\n",
-                )?;
-            }
-        }
+        self.render_epilog(console, command.epilog.as_deref())?;
+        self.render_footer(console)?;
 
         Ok(())
     }
 
-    fn render_group_help_into<W: io::Write>(
+    fn render_command_collection_help_into<W: io::Write>(
         &self,
         console: &mut Console<W>,
-        group: &Group,
+        command_like: &dyn CommandLike,
         ctx: &Context,
     ) -> io::Result<()> {
-        let usage = CommandLike::get_usage(group, ctx);
+        let command = command_like.declared_command();
+        self.render_header(console)?;
+        let usage = command_like.get_usage(ctx);
         let usage_text = self.render_usage_text(&usage);
         self.print_with_padding(
             console,
@@ -158,16 +370,15 @@ impl RichHelpRenderer {
 
         self.render_help_text(
             console,
-            group.command.help.as_deref(),
-            group.command.deprecated.as_deref(),
+            command.help.as_deref(),
+            command.deprecated.as_deref(),
         )?;
 
         if self.is_slim_theme() {
-            let commands = self.collect_commands(group);
-            let options = self.collect_options(&group.command, ctx);
+            let commands = self.collect_commands(command_like);
+            let options = self.collect_options(command, ctx);
             let arguments = if self.config.show_arguments.unwrap_or(false) {
-                group
-                    .command
+                command
                     .arguments
                     .iter()
                     .filter_map(|arg| arg.get_help_record())
@@ -177,48 +388,46 @@ impl RichHelpRenderer {
                 Vec::new()
             };
             self.render_slim_sections(console, &arguments, &options, &commands)?;
-            if let Some(epilog) = group.command.epilog.as_deref() {
-                if !epilog.is_empty() {
-                    console.print_text("")?;
-                    console.print(
-                        &Text::styled(epilog, self.config.style_helptext),
-                        None,
-                        None,
-                        None,
-                        false,
-                        "\n",
-                    )?;
-                }
-            }
+            self.render_epilog(console, command.epilog.as_deref())?;
+            self.render_footer(console)?;
             return Ok(());
         }
 
         let mut sections_printed = false;
 
-        let commands = self.collect_commands(group);
+        let commands = self.collect_commands(command_like);
 
-        let options = self.collect_options(&group.command, ctx);
+        let options = self.collect_options(command, ctx);
         let use_rule_options =
             self.use_rule_panels(&self.config.panel_options, &self.config.table_options);
         let use_rule_commands =
             self.use_rule_panels(&self.config.panel_commands, &self.config.table_commands);
 
         let show_args = self.config.show_arguments.unwrap_or(false);
-        let has_arguments = show_args && group.command.arguments.iter().any(|arg| !arg.hidden());
+        let has_arguments = show_args && command.arguments.iter().any(|arg| !arg.hidden());
 
-        if self.config.commands_before_options {
-            if !commands.is_empty() {
-                self.print_section_spacing(console, &mut sections_printed)?;
-                self.print_command_panels(console, &commands)?;
-            }
-        }
-
-        if has_arguments {
+        if self.config.commands_before_options && !commands.is_empty() {
             self.print_section_spacing(console, &mut sections_printed)?;
-            self.print_argument_panel(console, &group.command.arguments)?;
+            self.print_command_panels(console, &commands)?;
         }
 
-        if !options.is_empty() {
+        if has_arguments && !self.config.group_arguments_options {
+            self.print_section_spacing(console, &mut sections_printed)?;
+            self.print_argument_panel(console, &command.arguments)?;
+        }
+
+        if self.config.group_arguments_options && (has_arguments || !options.is_empty()) {
+            self.print_section_spacing(console, &mut sections_printed)?;
+            self.print_argument_option_panel(
+                console,
+                if has_arguments {
+                    &command.arguments
+                } else {
+                    &[]
+                },
+                &options,
+            )?;
+        } else if !options.is_empty() {
             self.print_section_spacing(console, &mut sections_printed)?;
             self.print_option_panels(console, &options)?;
             if !self.config.commands_before_options
@@ -229,27 +438,64 @@ impl RichHelpRenderer {
             }
         }
 
-        if !self.config.commands_before_options {
-            if !commands.is_empty() {
-                self.print_section_spacing(console, &mut sections_printed)?;
-                self.print_command_panels(console, &commands)?;
-            }
+        if !self.config.commands_before_options && !commands.is_empty() {
+            self.print_section_spacing(console, &mut sections_printed)?;
+            self.print_command_panels(console, &commands)?;
         }
 
-        if let Some(epilog) = group.command.epilog.as_deref() {
-            if !epilog.is_empty() {
-                console.print_text("")?;
-                console.print(
-                    &Text::styled(epilog, self.config.style_helptext),
-                    None,
-                    None,
-                    None,
-                    false,
-                    "\n",
-                )?;
-            }
-        }
+        self.render_epilog(console, command.epilog.as_deref())?;
+        self.render_footer(console)?;
 
+        Ok(())
+    }
+
+    fn render_header<W: io::Write>(&self, console: &mut Console<W>) -> io::Result<()> {
+        if let Some(header) = self
+            .config
+            .header_text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            self.print_with_padding(
+                console,
+                Text::styled(header, self.config.style_header_text),
+                self.config.padding_header_text,
+                Style::default(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn render_epilog<W: io::Write>(
+        &self,
+        console: &mut Console<W>,
+        epilog: Option<&str>,
+    ) -> io::Result<()> {
+        if let Some(epilog) = epilog.filter(|text| !text.is_empty()) {
+            self.print_with_padding(
+                console,
+                Text::styled(epilog, self.config.style_epilog_text),
+                self.config.padding_epilog,
+                self.config.style_padding_epilog,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn render_footer<W: io::Write>(&self, console: &mut Console<W>) -> io::Result<()> {
+        if let Some(footer) = self
+            .config
+            .footer_text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            self.print_with_padding(
+                console,
+                Text::styled(footer, self.config.style_footer_text),
+                self.config.padding_footer_text,
+                Style::default(),
+            )?;
+        }
         Ok(())
     }
 
@@ -262,8 +508,10 @@ impl RichHelpRenderer {
         let mut rendered = false;
         if let Some(help_text) = help {
             if !help_text.trim().is_empty() {
-                let mut decorated = help_text.to_string();
-                if let Some(dep) = deprecated {
+                let separate_deprecation = deprecated.is_some()
+                    && self.config.padding_helptext_deprecated.unpack() != (0, 0, 0, 0);
+                let mut decorated = self.apply_first_line_padding(help_text);
+                if let Some(dep) = deprecated.filter(|_| !separate_deprecation) {
                     if dep.is_empty() {
                         decorated = format!("{} {}", decorated, self.config.deprecated_string);
                     } else {
@@ -274,6 +522,7 @@ impl RichHelpRenderer {
                         );
                     }
                 }
+                self.validate_render_content(&decorated)?;
                 if self.config.text_markup == TextMarkup::Markdown {
                     let decorated = self.apply_paragraph_linebreaks(&decorated);
                     let mut normalized = decorated.replace("\n\n>", "\n__RC_BLOCK__\n>");
@@ -287,7 +536,8 @@ impl RichHelpRenderer {
                         self.config.style_padding_helptext,
                     )?;
                 } else {
-                    let help_text = self.render_help_text_block(&decorated, deprecated.is_some());
+                    let help_text =
+                        self.render_help_text_block(&decorated, deprecated.is_some())?;
                     self.print_with_padding(
                         console,
                         help_text,
@@ -296,6 +546,9 @@ impl RichHelpRenderer {
                     )?;
                 }
                 rendered = true;
+                if separate_deprecation {
+                    self.render_deprecation(console, deprecated.expect("checked above"))?;
+                }
             }
         }
         if !rendered {
@@ -317,58 +570,125 @@ impl RichHelpRenderer {
         Ok(())
     }
 
+    fn apply_first_line_padding(&self, value: &str) -> String {
+        let (top, right, bottom, left) = self.config.padding_helptext_first_line.unpack();
+        if (top, right, bottom, left) == (0, 0, 0, 0) {
+            return value.to_owned();
+        }
+        let (first, rest) = value.split_once('\n').unwrap_or((value, ""));
+        let mut padded = String::new();
+        padded.push_str(&"\n".repeat(top));
+        padded.push_str(&" ".repeat(left));
+        padded.push_str(first);
+        padded.push_str(&" ".repeat(right));
+        padded.push_str(&"\n".repeat(bottom));
+        if !rest.is_empty() {
+            padded.push('\n');
+            padded.push_str(rest);
+        }
+        padded
+    }
+
+    fn render_deprecation<W: io::Write>(
+        &self,
+        console: &mut Console<W>,
+        reason: &str,
+    ) -> io::Result<()> {
+        let message = if reason.is_empty() {
+            self.config.deprecated_string.clone()
+        } else {
+            self.config
+                .deprecated_with_reason_string
+                .replace("{}", reason)
+        };
+        self.print_with_padding(
+            console,
+            Text::styled(message, self.config.style_deprecated),
+            self.config.padding_helptext_deprecated,
+            self.config.style_padding_helptext,
+        )
+    }
+
     fn render_error_into<W: io::Write>(
         &self,
         console: &mut Console<W>,
         error: &ClickError,
+        parameter_source: Option<&str>,
     ) -> io::Result<()> {
         let mut message = if matches!(error, ClickError::Abort) {
             self.config.aborted_text.clone()
         } else {
             error.format_full()
         };
-        if let Some(source) = self.param_source_for_error(error) {
-            let suffix = if self.config.errors_param_source_format.contains("{}") {
-                self.config
-                    .errors_param_source_format
-                    .replace("{}", &source)
-            } else {
-                format!("{} {}", self.config.errors_param_source_format, source)
-            };
-            message = append_suffix_to_first_line(&message, &suffix);
+        if self.config.errors_show_param_source {
+            if let Some(source) = parameter_source {
+                let suffix = if self.config.errors_param_source_format.contains("{}") {
+                    self.config.errors_param_source_format.replace("{}", source)
+                } else {
+                    format!("{} {}", self.config.errors_param_source_format, source)
+                };
+                message = append_suffix_to_first_line(&message, &suffix);
+            }
         }
-        let body = Text::styled(&message, self.config.style_padding_errors);
-        let mut panel = Panel::new(Box::new(body))
-            .with_border_style(self.config.style_errors_panel_border)
-            .with_title_align(self.config.align_errors_panel)
-            .with_padding(self.config.padding_errors_panel);
+        let message_style = if matches!(error, ClickError::Abort) {
+            self.config.style_aborted
+        } else {
+            self.config.style_padding_errors
+        };
+        let body = Text::styled(&message, message_style);
         if let Some(box_type) = self.config.style_errors_panel_box {
-            panel = panel.with_box(box_type);
+            let title_text = self.build_panel_title(
+                &self.config.errors_panel_title,
+                self.config.style_errors_panel_border,
+                None,
+                self.config.style_errors_panel_border,
+                false,
+            );
+            let panel = Panel::new(Box::new(body))
+                .with_border_style(self.config.style_errors_panel_border)
+                .with_title_align(self.config.align_errors_panel)
+                .with_padding(self.config.padding_errors_panel)
+                .with_box(box_type)
+                .with_title_text(title_text);
+            console.print(&panel, None, None, None, false, "")?;
+        } else {
+            self.print_with_padding(
+                console,
+                body,
+                self.config.padding_errors_panel,
+                Style::default(),
+            )?;
         }
-        let title_text = self.build_panel_title(
-            &self.config.errors_panel_title,
-            self.config.style_errors_panel_border,
-            None,
-            self.config.style_errors_panel_border,
-            false,
-        );
-        panel = panel.with_title_text(title_text);
-        console.print(&panel, None, None, None, false, "")?;
 
         if let Some(ref suggestion) = self.config.errors_suggestion {
-            let text = Text::styled(
-                suggestion,
-                self.config
-                    .style_errors_suggestion
-                    .unwrap_or(self.config.style_option_help),
-            );
-            console.print(&text, None, None, None, false, "\n")?;
+            let text = self.render_error_suggestion(suggestion);
+            self.print_with_padding(
+                console,
+                text,
+                self.config.padding_errors_suggestion,
+                self.config.style_padding_errors,
+            )?;
         }
         if let Some(ref epilogue) = self.config.errors_epilogue {
             let text = Text::styled(epilogue, self.config.style_padding_errors);
-            console.print(&text, None, None, None, false, "\n")?;
+            self.print_with_padding(
+                console,
+                text,
+                self.config.padding_errors_epilogue,
+                self.config.style_padding_errors,
+            )?;
         }
         Ok(())
+    }
+
+    fn render_error_suggestion(&self, suggestion: &str) -> Text {
+        let base_style = self
+            .config
+            .style_errors_suggestion
+            .unwrap_or(self.config.style_option_help);
+        // Command-candidate spans exist only in structured error snapshots.
+        // This legacy string API deliberately does not infer them from quotes.
+        Text::styled(suggestion, base_style)
     }
 
     fn param_source_for_error(&self, error: &ClickError) -> Option<String> {
@@ -447,8 +767,7 @@ impl RichHelpRenderer {
                 panel_cfg.padding = PaddingDimensions::from((1, right, bottom, left));
             }
         }
-        let mut rule_panels: Vec<(String, Table, Option<String>, Style, Option<Style>, bool)> =
-            Vec::new();
+        let mut rule_panels: Vec<RulePanel> = Vec::new();
         let use_rule = self.use_rule_panels(&self.config.panel_options, &self.config.table_options);
 
         if !self.config.option_groups.is_empty() {
@@ -458,10 +777,15 @@ impl RichHelpRenderer {
                 if group_items.is_empty() {
                     continue;
                 }
-                let rows = self.build_option_rows(&group_items);
+                let rows = self.build_option_rows(&group_items)?;
                 let flex_last = self.should_flex_last_options(&group_items);
-                let table =
-                    self.build_table_from_rows(rows, &self.config.table_options, None, flex_last);
+                let table = self.build_table_from_rows(
+                    rows,
+                    &self.config.table_options,
+                    self.table_padding(TableKind::Options),
+                    None,
+                    flex_last,
+                );
                 let title_style = group
                     .title_style
                     .unwrap_or(self.config.panel_options.title_style);
@@ -496,10 +820,15 @@ impl RichHelpRenderer {
         }
 
         if !remaining.is_empty() {
-            let rows = self.build_option_rows(&remaining);
+            let rows = self.build_option_rows(&remaining)?;
             let flex_last = self.should_flex_last_options(&remaining);
-            let table =
-                self.build_table_from_rows(rows, &self.config.table_options, None, flex_last);
+            let table = self.build_table_from_rows(
+                rows,
+                &self.config.table_options,
+                self.table_padding(TableKind::Options),
+                None,
+                flex_last,
+            );
             if use_rule {
                 rule_panels.push((
                     self.config.options_panel_title.clone(),
@@ -561,8 +890,7 @@ impl RichHelpRenderer {
     ) -> io::Result<()> {
         let mut remaining = commands.to_vec();
         let mut panels = Vec::new();
-        let mut rule_panels: Vec<(String, Table, Option<String>, Style, Option<Style>, bool)> =
-            Vec::new();
+        let mut rule_panels: Vec<RulePanel> = Vec::new();
         let use_rule =
             self.use_rule_panels(&self.config.panel_commands, &self.config.table_commands);
 
@@ -574,20 +902,15 @@ impl RichHelpRenderer {
                     continue;
                 }
                 let rows = self.build_command_rows(&group_items);
-                let mut table_cfg = self.config.table_commands.clone();
-                if use_rule {
-                    let max_name_len = group_items
-                        .iter()
-                        .map(|entry| entry.name.len())
-                        .max()
-                        .unwrap_or(0);
-                    if max_name_len <= 6 {
-                        table_cfg.padding = (table_cfg.padding.0, 1);
-                    }
-                }
+                let max_name_len = group_items
+                    .iter()
+                    .map(|entry| entry.name.len())
+                    .max()
+                    .unwrap_or(0);
                 let table = self.build_table_from_rows(
                     rows,
-                    &table_cfg,
+                    &self.config.table_commands,
+                    self.command_table_padding(use_rule && max_name_len <= 6),
                     self.config.style_commands_table_column_width_ratio,
                     false,
                 );
@@ -626,20 +949,15 @@ impl RichHelpRenderer {
 
         if !remaining.is_empty() {
             let rows = self.build_command_rows(&remaining);
-            let mut table_cfg = self.config.table_commands.clone();
-            if use_rule {
-                let max_name_len = remaining
-                    .iter()
-                    .map(|entry| entry.name.len())
-                    .max()
-                    .unwrap_or(0);
-                if max_name_len <= 6 {
-                    table_cfg.padding = (table_cfg.padding.0, 1);
-                }
-            }
+            let max_name_len = remaining
+                .iter()
+                .map(|entry| entry.name.len())
+                .max()
+                .unwrap_or(0);
             let table = self.build_table_from_rows(
                 rows,
-                &table_cfg,
+                &self.config.table_commands,
+                self.command_table_padding(use_rule && max_name_len <= 6),
                 self.config.style_commands_table_column_width_ratio,
                 false,
             );
@@ -707,11 +1025,13 @@ impl RichHelpRenderer {
         arguments: &[Argument],
     ) -> io::Result<()> {
         let rows = self.build_argument_rows(arguments);
-        let mut table_cfg = self.config.table_arguments.clone();
-        table_cfg.padding = (0, 2);
-        table_cfg.collapse_padding = true;
-        table_cfg.expand = false;
-        let table = self.build_table_from_rows(rows, &table_cfg, None, false);
+        let table = self.build_table_from_rows(
+            rows,
+            &self.config.table_arguments,
+            self.table_padding(TableKind::Arguments),
+            None,
+            false,
+        );
         let panel = self.build_panel(
             &self.config.arguments_panel_title,
             table,
@@ -724,10 +1044,63 @@ impl RichHelpRenderer {
         console.print(&panel, None, None, None, false, "")
     }
 
+    fn print_argument_option_panel<W: io::Write>(
+        &self,
+        console: &mut Console<W>,
+        arguments: &[Argument],
+        options: &[click::option::ClickOption],
+    ) -> io::Result<()> {
+        let mut tables: Vec<Arc<dyn rich_rs::Renderable>> = Vec::new();
+        if !arguments.is_empty() {
+            let rows = self.build_argument_rows(arguments);
+            tables.push(Arc::new(self.build_table_from_rows(
+                rows,
+                &self.config.table_arguments,
+                self.table_padding(TableKind::Arguments),
+                None,
+                false,
+            )));
+        }
+        if !options.is_empty() {
+            let rows = self.build_option_rows(options)?;
+            tables.push(Arc::new(self.build_table_from_rows(
+                rows,
+                &self.config.table_options,
+                self.table_padding(TableKind::Options),
+                None,
+                self.should_flex_last_options(options),
+            )));
+        }
+        let content = RenderGroup::from_arcs(tables).with_fit(false);
+        let title = format!(
+            "{}{}{}",
+            self.config.arguments_panel_title,
+            self.config.delimiter_slash,
+            self.config.options_panel_title
+        );
+        let title_text = self.build_panel_title(
+            &title,
+            self.config.panel_options.title_style,
+            None,
+            self.config.style_options_panel_help_style,
+            self.config.panel_inline_help_in_title,
+        );
+        let panel = Panel::new(Box::new(content))
+            .with_box(self.config.panel_options.box_type)
+            .with_title_text(title_text)
+            .with_title_align(self.config.panel_options.align)
+            .with_border_style(self.config.panel_options.border_style)
+            .with_style(self.config.panel_options.panel_style)
+            .with_padding(self.config.panel_options.padding)
+            .with_expand(self.config.panel_options.expand);
+        console.print(&panel, None, None, None, false, "")
+    }
+
     fn build_table_from_rows(
         &self,
         rows: Vec<Vec<Box<dyn rich_rs::Renderable + Send + Sync>>>,
         table_cfg: &TableConfig,
+        padding: PaddingDimensions,
         ratios: Option<(Option<usize>, Option<usize>)>,
         flex_last: bool,
     ) -> Table {
@@ -736,7 +1109,7 @@ impl RichHelpRenderer {
         } else {
             Table::grid()
         }
-        .with_padding(table_cfg.padding.0, table_cfg.padding.1)
+        .with_padding_dims(padding)
         .with_collapse_padding(table_cfg.collapse_padding)
         .with_pad_edge(table_cfg.pad_edge)
         .with_show_lines(table_cfg.show_lines)
@@ -779,6 +1152,36 @@ impl RichHelpRenderer {
         table
     }
 
+    fn table_padding(&self, kind: TableKind) -> PaddingDimensions {
+        if let Some(config) = &self.resolved_config {
+            return match kind {
+                TableKind::Options => config.options().table().padding().to_rich_padding(),
+                TableKind::Commands => config.commands().table().padding().to_rich_padding(),
+                TableKind::Arguments => config.arguments().table().padding().to_rich_padding(),
+            };
+        }
+        match kind {
+            TableKind::Options => self.config.style_options_table_padding,
+            TableKind::Commands => self.config.style_commands_table_padding,
+            TableKind::Arguments => PaddingDimensions::from((
+                0,
+                self.config.table_arguments.padding.1,
+                0,
+                self.config.table_arguments.padding.0,
+            )),
+        }
+    }
+
+    fn command_table_padding(&self, compact_rule: bool) -> PaddingDimensions {
+        let padding = self.table_padding(TableKind::Commands);
+        if !compact_rule {
+            return padding;
+        }
+        let (top, _, bottom, left) = padding.unpack();
+        PaddingDimensions::from((top, 1, bottom, left))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_panel(
         &self,
         title: &str,
@@ -802,6 +1205,7 @@ impl RichHelpRenderer {
             .with_expand(panel_cfg.expand)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_rule_panel<W: io::Write>(
         &self,
         console: &mut Console<W>,
@@ -837,7 +1241,11 @@ impl RichHelpRenderer {
     }
 
     fn create_capture_console(&self) -> Console<Vec<u8>> {
-        let mut options = ConsoleOptions::from_terminal();
+        let mut options = if self.explicit_console_defaults {
+            ConsoleOptions::default()
+        } else {
+            ConsoleOptions::from_terminal()
+        };
         if let Some(width) = self.config.width {
             options.size.0 = width;
             options.max_width = width;
@@ -845,10 +1253,13 @@ impl RichHelpRenderer {
         if let Some(max_width) = self.config.max_width {
             options.max_width = max_width;
         }
-        options.color_system = self
-            .config
-            .color_system
-            .to_color_system(options.color_system);
+        options.color_system = if self.explicit_console_defaults {
+            downgrade_color_system(options.color_system, self.config.color_system)
+        } else {
+            self.config
+                .color_system
+                .to_color_system(options.color_system)
+        };
         if let Some(force_terminal) = self.config.force_terminal {
             options.is_terminal = force_terminal;
             if !force_terminal {
@@ -874,14 +1285,13 @@ impl RichHelpRenderer {
         text
     }
 
-    fn render_help_text_block(&self, text: &str, has_deprecated: bool) -> Text {
+    fn render_help_text_block(&self, text: &str, has_deprecated: bool) -> io::Result<Text> {
         let source = self.apply_paragraph_linebreaks(text);
-        match self.config.text_markup {
+        let rendered = match self.config.text_markup {
             TextMarkup::Markdown => Text::plain(text),
             TextMarkup::Rich => {
                 let emojis = self.config.text_emojis.unwrap_or(true);
-                let mut rendered =
-                    Text::from_markup(&source, emojis).unwrap_or_else(|_| Text::plain(&source));
+                let mut rendered = Text::from_markup(&source, emojis).map_err(invalid_markup)?;
                 self.apply_help_styles(&mut rendered, &source, has_deprecated, true);
                 rendered
             }
@@ -895,7 +1305,8 @@ impl RichHelpRenderer {
                 self.apply_help_styles(&mut rendered, &source, has_deprecated, true);
                 rendered
             }
-        }
+        };
+        Ok(rendered)
     }
 
     fn apply_help_styles(
@@ -1083,62 +1494,59 @@ impl RichHelpRenderer {
         options
     }
 
-    fn collect_commands(&self, group: &Group) -> Vec<CommandEntry> {
+    fn collect_commands(&self, command_like: &dyn CommandLike) -> Vec<CommandEntry> {
         let mut commands = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if self.config.show_commands.unwrap_or(true) {
-            for (registered, cmd) in group.list_command_entries() {
-                let ptr = cmd as *const dyn CommandLike as *const () as usize;
-                if seen.contains(&ptr) {
+            let registrations = command_like.declared_registrations();
+            for registration in &registrations {
+                let registered = registration.name;
+                let cmd = registration.command;
+                let identity = cmd.definition_identity();
+                if !seen.insert(identity) {
                     continue;
                 }
-                seen.insert(ptr);
                 if cmd.is_hidden() {
                     continue;
                 }
-                let canonical = cmd.name().unwrap_or(&registered).to_string();
-                let mut aliases = group.list_command_aliases(&registered);
-                if registered != canonical && !aliases.iter().any(|a| a == &registered) {
-                    aliases.push(registered.clone());
-                }
-                if let Some(extra) = self.config.command_aliases.get(&registered) {
+                // The first surviving registration is the invocable primary
+                // name. A collection may suppress a source's canonical name
+                // through base precedence while retaining another alias.
+                let primary = registered.to_owned();
+                let mut aliases = registrations
+                    .iter()
+                    .filter(|candidate| candidate.command.definition_identity() == identity)
+                    .map(|candidate| candidate.name.to_owned())
+                    .collect::<Vec<_>>();
+                if let Some(extra) = self.config.command_aliases.get(registered) {
                     aliases.extend(extra.iter().cloned());
                 }
                 aliases.sort();
                 aliases.dedup();
-                aliases.retain(|a| a != &canonical);
+                aliases.retain(|alias| alias != &primary);
 
-                let mut help = if self.config.use_click_short_help {
+                let help = if self.config.use_click_short_help {
                     cmd.get_short_help()
                 } else {
-                    let raw = if let Some(cmd) = cmd.as_any().downcast_ref::<Command>() {
-                        cmd.short_help.as_deref().or(cmd.help.as_deref())
-                    } else if let Some(group) = cmd.as_any().downcast_ref::<Group>() {
-                        group
-                            .command
-                            .short_help
-                            .as_deref()
-                            .or(group.command.help.as_deref())
-                    } else {
-                        None
-                    };
+                    let declared = cmd.declared_command();
+                    let raw = declared.short_help.as_deref().or(declared.help.as_deref());
                     raw.map(|v| self.normalize_first_paragraph(v))
                         .unwrap_or_default()
                 };
-                if self.config.helptext_show_aliases && !aliases.is_empty() {
+                let alias_appendix = if self.config.helptext_show_aliases && !aliases.is_empty() {
                     let joined = aliases.join(&self.config.delimiter_comma);
-                    let alias_text = self.config.helptext_aliases_string.replace("{}", &joined);
-                    if help.is_empty() {
-                        help = alias_text;
-                    } else {
-                        help = format!("{}  {}", help, alias_text);
-                    }
-                }
+                    Some(self.config.helptext_aliases_string.replace("{}", &joined))
+                } else {
+                    None
+                };
 
+                let deprecated = cmd.declared_command().deprecated.clone();
                 commands.push(CommandEntry {
-                    name: canonical,
+                    name: primary,
                     help,
                     aliases,
+                    alias_appendix,
+                    deprecated,
                 });
             }
         }
@@ -1148,7 +1556,7 @@ impl RichHelpRenderer {
     fn build_option_rows(
         &self,
         options: &[click::option::ClickOption],
-    ) -> Vec<Vec<Box<dyn rich_rs::Renderable + Send + Sync>>> {
+    ) -> io::Result<Vec<Vec<Box<dyn rich_rs::Renderable + Send + Sync>>>> {
         let mut rows = Vec::new();
         let mut column_types = self.config.options_table_column_types.clone();
         if self.config.show_metavars_column == Some(false) {
@@ -1172,7 +1580,7 @@ impl RichHelpRenderer {
         for opt in options {
             let mut row = Vec::new();
             for col in &column_types {
-                let cell = self.build_option_column(opt, col);
+                let cell = self.build_option_column(opt, col)?;
                 if let Some(renderable) = cell {
                     row.push(renderable);
                 } else {
@@ -1184,7 +1592,7 @@ impl RichHelpRenderer {
             rows.push(row);
         }
 
-        rows
+        Ok(rows)
     }
 
     fn build_argument_rows(
@@ -1279,7 +1687,7 @@ impl RichHelpRenderer {
                             Box::new(t)
                         }
                     }
-                    "help" => Box::new(Text::styled(&entry.help, self.config.style_command_help)),
+                    "help" => Box::new(self.build_command_help_text(entry)),
                     _ => Box::new(Text::plain("")),
                 };
                 row.push(cell);
@@ -1294,14 +1702,14 @@ impl RichHelpRenderer {
         &self,
         opt: &click::option::ClickOption,
         column: &str,
-    ) -> Option<Box<dyn rich_rs::Renderable + Send + Sync>> {
-        match column {
+    ) -> io::Result<Option<Box<dyn rich_rs::Renderable + Send + Sync>>> {
+        let cell: Option<Box<dyn rich_rs::Renderable + Send + Sync>> = match column {
             "required" => {
                 if opt.required() {
                     Some(Box::new(Text::styled(
                         &self.config.required_short_string,
                         self.config.style_required_short,
-                    )))
+                    )) as Box<_>)
                 } else {
                     None
                 }
@@ -1316,7 +1724,7 @@ impl RichHelpRenderer {
                         Some(self.config.style_option_help),
                     );
                     text.append(&opt.short[1], Some(self.config.style_switch));
-                    Some(Box::new(text))
+                    Some(Box::new(text) as Box<_>)
                 } else {
                     self.build_option_list(&opt.short, self.config.style_switch)
                 }
@@ -1339,11 +1747,12 @@ impl RichHelpRenderer {
                     let markdown = self.build_option_help_markdown(opt);
                     Some(Box::new(Markdown::new(markdown).with_hyperlinks(true)) as Box<_>)
                 } else {
-                    Some(Box::new(self.build_option_help_text(opt)) as Box<_>)
+                    Some(Box::new(self.build_option_help_text(opt)?) as Box<_>)
                 }
             }
             _ => None,
-        }
+        };
+        Ok(cell)
     }
 
     fn build_option_list(
@@ -1365,6 +1774,54 @@ impl RichHelpRenderer {
             text.append(item, Some(style));
         }
         Some(Box::new(text))
+    }
+
+    fn build_command_help_text(&self, entry: &CommandEntry) -> Text {
+        let mut text = Text::styled("", self.config.style_command_help);
+        let mut first = true;
+        for section in &self.config.commands_table_help_sections {
+            match section.as_str() {
+                "help" if !entry.help.is_empty() => {
+                    if !first {
+                        text.append(" ", Some(self.config.style_command_help));
+                    }
+                    text.append(&entry.help, Some(self.config.style_command_help));
+                    if let Some(aliases) = &entry.alias_appendix {
+                        text.append("  ", Some(self.config.style_command_help));
+                        text.append(
+                            aliases,
+                            Some(
+                                self.config
+                                    .style_helptext_aliases
+                                    .unwrap_or(self.config.style_command_help),
+                            ),
+                        );
+                    }
+                    first = false;
+                    continue;
+                }
+                "deprecated" => {
+                    let value = entry.deprecated.as_deref().map(|reason| {
+                        if reason.is_empty() {
+                            self.config.deprecated_string.clone()
+                        } else {
+                            self.config
+                                .deprecated_with_reason_string
+                                .replace("{}", reason)
+                        }
+                    });
+                    if let Some(value) = value {
+                        if !first {
+                            text.append(" ", Some(self.config.style_command_help));
+                        }
+                        text.append(value, Some(self.config.style_deprecated));
+                        first = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text
     }
 
     fn build_option_long(
@@ -1462,7 +1919,7 @@ impl RichHelpRenderer {
         Some(Box::new(text))
     }
 
-    fn build_option_help_text(&self, opt: &click::option::ClickOption) -> Text {
+    fn build_option_help_text(&self, opt: &click::option::ClickOption) -> io::Result<Text> {
         let mut text = Text::styled("", self.config.style_option_help);
         let mut first = true;
         let separator = if self.config.text_markup == TextMarkup::Markdown {
@@ -1528,9 +1985,10 @@ impl RichHelpRenderer {
                 "metavar" => self
                     .option_metavar(opt)
                     .map(|mv| self.config.append_metavars_help_string.replace("{}", &mv)),
-                "range" => self
-                    .option_metavar(opt)
-                    .map(|mv| self.config.append_range_help_string.replace("{}", &mv)),
+                // Exact range presentation belongs to the structured snapshot
+                // renderer. The legacy live-object API has no semantic range
+                // record and must not infer one from a metavar string.
+                "range" => None,
                 "prompt" => self.prompt_label_for_option(opt),
                 "deprecated" => None,
                 _ => None,
@@ -1541,8 +1999,7 @@ impl RichHelpRenderer {
                 }
                 if section == "help" && self.config.text_markup == TextMarkup::Rich {
                     let emojis = self.config.text_emojis.unwrap_or(true);
-                    let mut rendered =
-                        Text::from_markup(&piece, emojis).unwrap_or_else(|_| Text::plain(&piece));
+                    let mut rendered = Text::from_markup(&piece, emojis).map_err(invalid_markup)?;
                     rendered.stylize(
                         0,
                         rendered.plain_text().len(),
@@ -1557,7 +2014,11 @@ impl RichHelpRenderer {
                         "envvar" => self.config.style_option_envvar,
                         "default" => self.config.style_option_default,
                         "required" => self.config.style_required_long,
-                        "metavar" | "range" => self.config.style_metavar_append,
+                        "metavar" => self.config.style_metavar_append,
+                        "range" => self
+                            .config
+                            .style_range_append
+                            .unwrap_or(self.config.style_option_help),
                         _ => self.config.style_option_help,
                     };
                     text.append(piece, Some(style));
@@ -1589,7 +2050,7 @@ impl RichHelpRenderer {
                 text.append(piece, Some(self.config.style_option_help));
             }
         }
-        text
+        Ok(text)
     }
 
     fn build_option_help_markdown(&self, opt: &click::option::ClickOption) -> String {
@@ -1652,9 +2113,7 @@ impl RichHelpRenderer {
                 "metavar" => self
                     .option_metavar(opt)
                     .map(|mv| self.config.append_metavars_help_string.replace("{}", &mv)),
-                "range" => self
-                    .option_metavar(opt)
-                    .map(|mv| self.config.append_range_help_string.replace("{}", &mv)),
+                "range" => None,
                 "prompt" => self.prompt_label_for_option(opt),
                 "deprecated" => None,
                 _ => None,
@@ -1739,7 +2198,7 @@ impl RichHelpRenderer {
             }
             let rows = options
                 .iter()
-                .map(|opt| {
+                .map(|opt| -> io::Result<_> {
                     let mut left = self.slim_option_name(opt);
                     if let Some(mv) = self.option_metavar(opt) {
                         left.push(' ');
@@ -1747,10 +2206,10 @@ impl RichHelpRenderer {
                         left.push_str(&mv);
                         left.push('>');
                     }
-                    let help = self.build_option_help_text(opt).plain_text().to_string();
-                    (left, help)
+                    let help = self.build_option_help_text(opt)?.plain_text().to_string();
+                    Ok((left, help))
                 })
-                .collect::<Vec<_>>();
+                .collect::<io::Result<Vec<_>>>()?;
             self.render_slim_list(console, "Options:", &rows)?;
             printed_any = true;
         }
@@ -1878,31 +2337,32 @@ impl RichHelpRenderer {
 
 /// Extension trait for getting rich help output.
 pub trait RichHelp {
-    fn get_rich_help(&self, ctx: &Context) -> String;
-    fn get_rich_help_with(&self, ctx: &Context, config: &RichHelpConfig) -> String;
+    fn get_rich_help(&self, ctx: &Context) -> io::Result<String>;
+    fn get_rich_help_with(&self, ctx: &Context, config: &RichHelpConfig) -> io::Result<String>;
 }
 
 impl RichHelp for Command {
-    fn get_rich_help(&self, ctx: &Context) -> String {
+    fn get_rich_help(&self, ctx: &Context) -> io::Result<String> {
         RichHelpRenderer::new(RichHelpConfig::default()).render_command_help(self, ctx)
     }
 
-    fn get_rich_help_with(&self, ctx: &Context, config: &RichHelpConfig) -> String {
+    fn get_rich_help_with(&self, ctx: &Context, config: &RichHelpConfig) -> io::Result<String> {
         RichHelpRenderer::new(config.clone()).render_command_help(self, ctx)
     }
 }
 
 impl RichHelp for Group {
-    fn get_rich_help(&self, ctx: &Context) -> String {
+    fn get_rich_help(&self, ctx: &Context) -> io::Result<String> {
         RichHelpRenderer::new(RichHelpConfig::default()).render_group_help(self, ctx)
     }
 
-    fn get_rich_help_with(&self, ctx: &Context, config: &RichHelpConfig) -> String {
+    fn get_rich_help_with(&self, ctx: &Context, config: &RichHelpConfig) -> io::Result<String> {
         RichHelpRenderer::new(config.clone()).render_group_help(self, ctx)
     }
 }
 
 /// Run a command with rich help output when --help is requested.
+#[allow(clippy::arc_with_non_send_sync)]
 pub fn main_rich_command(
     command: &Command,
     args: Vec<String>,
@@ -1922,20 +2382,21 @@ pub fn main_rich_command(
     match ctx_result {
         Ok(ctx) => {
             let ctx = Arc::new(ctx);
-            push_context(Arc::clone(&ctx));
+            let active_context = enter_context(Arc::clone(&ctx));
             let result = command.invoke(&ctx);
-            pop_context();
-            ctx.close();
-            result
+            let cleanup = active_context.finish().map_err(ClickError::from);
+            result.map(|_| ()).and(cleanup)
         }
         Err(ClickError::Exit { code: 0 }) => {
             if let Some(version_output) = get_version_output_from_args(command, &args_for_eager) {
-                println!("{}", version_output);
+                write_process_stdout(&format!("{version_output}\n"))?;
                 return Ok(());
             }
             let ctx = ContextBuilder::new().info_name(&prog_name).build();
-            let help = RichHelpRenderer::new(config.clone()).render_command_help(command, &ctx);
-            print!("{}", help);
+            let help = RichHelpRenderer::new(config.clone())
+                .render_command_help(command, &ctx)
+                .map_err(render_io_to_click)?;
+            write_process_stdout(&help)?;
             Ok(())
         }
         Err(e) => Err(e),
@@ -1943,6 +2404,7 @@ pub fn main_rich_command(
 }
 
 /// Run a command with rich help output and rich error rendering.
+#[allow(clippy::arc_with_non_send_sync)]
 pub fn main_rich_command_with_errors(
     command: &Command,
     args: Vec<String>,
@@ -1962,86 +2424,89 @@ pub fn main_rich_command_with_errors(
     match ctx_result {
         Ok(ctx) => {
             let ctx = Arc::new(ctx);
-            push_context(Arc::clone(&ctx));
+            let active_context = enter_context(Arc::clone(&ctx));
             let result = command.invoke(&ctx);
-            if let Err(ref err) = result {
+            let rendered_error = if let Err(ref err) = result {
                 let renderer = RichHelpRenderer::new(config.clone());
-                eprint!("{}", renderer.render_error(err));
+                renderer.render_error(err).map_err(render_io_to_click)
+            } else {
+                Ok(String::new())
+            };
+            let cleanup = active_context.finish().map_err(ClickError::from);
+            let rendered_error = rendered_error?;
+            if !rendered_error.is_empty() {
+                write_process_stderr(&rendered_error)?;
             }
-            pop_context();
-            ctx.close();
-            result
+            cleanup?;
+            result.map(|_| ())
         }
         Err(ClickError::Exit { code: 0 }) => {
             if let Some(version_output) = get_version_output_from_args(command, &args_for_eager) {
-                println!("{}", version_output);
+                write_process_stdout(&format!("{version_output}\n"))?;
                 return Ok(());
             }
             let ctx = ContextBuilder::new().info_name(&prog_name).build();
-            let help = RichHelpRenderer::new(config.clone()).render_command_help(command, &ctx);
-            print!("{}", help);
+            let help = RichHelpRenderer::new(config.clone())
+                .render_command_help(command, &ctx)
+                .map_err(render_io_to_click)?;
+            write_process_stdout(&help)?;
             Ok(())
         }
         Err(err) => {
             let renderer = RichHelpRenderer::new(config.clone());
-            eprint!("{}", renderer.render_error(&err));
+            write_process_stderr(&renderer.render_error(&err).map_err(render_io_to_click)?)?;
             Err(err)
         }
     }
 }
 
-/// Build a `HelpRenderer` that dispatches to the rich renderer by downcasting
-/// the `&dyn CommandLike` to `&Group` or `&Command`.
+/// Build a `HelpRenderer` that preserves the concrete declaration's semantic
+/// kind and registration edges without trait-object downcasts.
 ///
-/// This is installed into the root context by [`make_rich_group_context`] so that
+/// This is installed into the root context by
+/// [`make_rich_command_collection_context`] so that
 /// `Group::invoke` will call it for any subcommand's `--help` (i.e. `Exit{0}`
 /// from `make_context`), producing rich-formatted output instead of the plain
 /// `cmd.get_help()` fallback.
 fn build_rich_help_renderer(config: RichHelpConfig) -> HelpRenderer {
     Arc::new(move |cmd: &dyn CommandLike, ctx: &Context| {
         let rich = RichHelpRenderer::new(config.clone());
-        if let Some(group) = cmd.as_any().downcast_ref::<Group>() {
-            rich.render_group_help(group, ctx)
-        } else if let Some(command) = cmd.as_any().downcast_ref::<Command>() {
-            rich.render_command_help(command, ctx)
-        } else {
-            // Fallback: use the CommandLike's own plain help
-            cmd.get_help(ctx)
-        }
+        let rendered = rich.render_command_like_help(cmd, ctx);
+        rendered.unwrap_or_else(|error| format!("Rich help rendering failed: {error}\n"))
     })
 }
 
-/// Build the root context for a `Group`, mirroring `Group::make_context` but
-/// also installing the rich help renderer so subcommand `--help` requests are
-/// rendered richly.
+/// Build a root context for any group-like declaration while installing the
+/// rich renderer used by nested `--help` dispatch.
 ///
 /// Returns `Err(Exit{0})` if the group's own `--help` is triggered (caller
 /// handles that by printing rich group help directly).
-fn make_rich_group_context(
-    group: &Group,
+fn make_rich_command_collection_context(
+    command_like: &dyn CommandLike,
     prog_name: &str,
     args: Vec<String>,
     renderer: HelpRenderer,
 ) -> Result<Context, ClickError> {
-    let builder = ContextBuilder::new()
-        .info_name(prog_name)
-        .allow_extra_args(true)
-        .allow_interspersed_args(false)
-        .help_renderer(renderer);
-
-    // Groups do not have a parent at root level.
-    let mut ctx = builder.build();
-    group.command.parse_args(&mut ctx, args)?;
+    let mut ctx = command_like.make_context(prog_name, args, None)?;
+    ctx.set_help_renderer(renderer);
     Ok(ctx)
 }
 
-/// Run a group with rich help output when --help is requested.
-pub fn main_rich_group(
-    group: &Group,
+/// Run any group-like Click declaration with rich help output.
+#[allow(clippy::arc_with_non_send_sync)]
+pub fn main_rich_command_collection(
+    command_like: &dyn CommandLike,
     args: Vec<String>,
     config: &RichHelpConfig,
 ) -> Result<(), ClickError> {
-    let prog_name = CommandLike::name(group)
+    if command_like.command_kind() == CommandNodeKind::Command {
+        return Err(ClickError::usage(
+            "main_rich_command_collection requires a group or command collection",
+        ));
+    }
+    let command = command_like.declared_command();
+    let prog_name = command_like
+        .name()
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
             std::env::args()
@@ -2051,40 +2516,56 @@ pub fn main_rich_group(
 
     let args_for_eager = args.clone();
     let renderer = build_rich_help_renderer(config.clone());
-    let ctx_result = make_rich_group_context(group, &prog_name, args, renderer);
+    let ctx_result = make_rich_command_collection_context(command_like, &prog_name, args, renderer);
 
     match ctx_result {
         Ok(ctx) => {
             let ctx = Arc::new(ctx);
-            push_context(Arc::clone(&ctx));
-            let result = group.invoke(&ctx);
-            pop_context();
-            ctx.close();
-            result
+            let active_context = enter_context(Arc::clone(&ctx));
+            let result = command_like.invoke(&ctx);
+            let cleanup = active_context.finish().map_err(ClickError::from);
+            result.map(|_| ()).and(cleanup)
         }
         Err(ClickError::Exit { code: 0 }) => {
-            if let Some(version_output) =
-                get_version_output_from_args(&group.command, &args_for_eager)
-            {
-                println!("{}", version_output);
+            if let Some(version_output) = get_version_output_from_args(command, &args_for_eager) {
+                write_process_stdout(&format!("{version_output}\n"))?;
                 return Ok(());
             }
             let ctx = ContextBuilder::new().info_name(&prog_name).build();
-            let help = RichHelpRenderer::new(config.clone()).render_group_help(group, &ctx);
-            print!("{}", help);
+            let help = RichHelpRenderer::new(config.clone())
+                .render_command_like_help(command_like, &ctx)
+                .map_err(render_io_to_click)?;
+            write_process_stdout(&help)?;
             Ok(())
         }
         Err(e) => Err(e),
     }
 }
 
-/// Run a group with rich help output and rich error rendering.
-pub fn main_rich_group_with_errors(
+/// Run a concrete group with rich help output.
+pub fn main_rich_group(
     group: &Group,
     args: Vec<String>,
     config: &RichHelpConfig,
 ) -> Result<(), ClickError> {
-    let prog_name = CommandLike::name(group)
+    main_rich_command_collection(group, args, config)
+}
+
+/// Run any group-like Click declaration with rich help and rich errors.
+#[allow(clippy::arc_with_non_send_sync)]
+pub fn main_rich_command_collection_with_errors(
+    command_like: &dyn CommandLike,
+    args: Vec<String>,
+    config: &RichHelpConfig,
+) -> Result<(), ClickError> {
+    if command_like.command_kind() == CommandNodeKind::Command {
+        return Err(ClickError::usage(
+            "main_rich_command_collection_with_errors requires a group or command collection",
+        ));
+    }
+    let command = command_like.declared_command();
+    let prog_name = command_like
+        .name()
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
             std::env::args()
@@ -2094,39 +2575,54 @@ pub fn main_rich_group_with_errors(
 
     let args_for_eager = args.clone();
     let renderer = build_rich_help_renderer(config.clone());
-    let ctx_result = make_rich_group_context(group, &prog_name, args, renderer);
+    let ctx_result = make_rich_command_collection_context(command_like, &prog_name, args, renderer);
 
     match ctx_result {
         Ok(ctx) => {
             let ctx = Arc::new(ctx);
-            push_context(Arc::clone(&ctx));
-            let result = group.invoke(&ctx);
-            if let Err(ref err) = result {
+            let active_context = enter_context(Arc::clone(&ctx));
+            let result = command_like.invoke(&ctx);
+            let rendered_error = if let Err(ref err) = result {
                 let renderer = RichHelpRenderer::new(config.clone());
-                eprint!("{}", renderer.render_error(err));
+                renderer.render_error(err).map_err(render_io_to_click)
+            } else {
+                Ok(String::new())
+            };
+            let cleanup = active_context.finish().map_err(ClickError::from);
+            let rendered_error = rendered_error?;
+            if !rendered_error.is_empty() {
+                write_process_stderr(&rendered_error)?;
             }
-            pop_context();
-            ctx.close();
-            result
+            cleanup?;
+            result.map(|_| ())
         }
         Err(ClickError::Exit { code: 0 }) => {
-            if let Some(version_output) =
-                get_version_output_from_args(&group.command, &args_for_eager)
-            {
-                println!("{}", version_output);
+            if let Some(version_output) = get_version_output_from_args(command, &args_for_eager) {
+                write_process_stdout(&format!("{version_output}\n"))?;
                 return Ok(());
             }
             let ctx = ContextBuilder::new().info_name(&prog_name).build();
-            let help = RichHelpRenderer::new(config.clone()).render_group_help(group, &ctx);
-            print!("{}", help);
+            let help = RichHelpRenderer::new(config.clone())
+                .render_command_like_help(command_like, &ctx)
+                .map_err(render_io_to_click)?;
+            write_process_stdout(&help)?;
             Ok(())
         }
         Err(err) => {
             let renderer = RichHelpRenderer::new(config.clone());
-            eprint!("{}", renderer.render_error(&err));
+            write_process_stderr(&renderer.render_error(&err).map_err(render_io_to_click)?)?;
             Err(err)
         }
     }
+}
+
+/// Run a concrete group with rich help and rich error rendering.
+pub fn main_rich_group_with_errors(
+    group: &Group,
+    args: Vec<String>,
+    config: &RichHelpConfig,
+) -> Result<(), ClickError> {
+    main_rich_command_collection_with_errors(group, args, config)
 }
 
 fn get_version_output_from_args(command: &Command, args: &[String]) -> Option<String> {
@@ -2140,6 +2636,29 @@ fn get_version_output_from_args(command: &Command, args: &[String]) -> Option<St
         }
     }
     None
+}
+
+fn render_io_to_click(error: io::Error) -> ClickError {
+    ClickError::UsageError {
+        message: format!("Rich rendering failed: {error}"),
+        ctx: None,
+    }
+}
+
+fn write_process_stdout(value: &str) -> Result<(), ClickError> {
+    let mut output = io::stdout().lock();
+    output
+        .write_all(value.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(render_io_to_click)
+}
+
+fn write_process_stderr(value: &str) -> Result<(), ClickError> {
+    let mut output = io::stderr().lock();
+    output
+        .write_all(value.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(render_io_to_click)
 }
 
 fn arg_matches_opt(arg: &str, opt: &str) -> bool {
@@ -2170,10 +2689,129 @@ fn append_suffix_to_first_line(message: &str, suffix: &str) -> String {
     }
 }
 
+fn validate_controls(value: &str, ansi: bool) -> io::Result<()> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == 0x1b && ansi {
+            if bytes.get(index + 1) == Some(&b'[') {
+                index += 2;
+                while matches!(bytes.get(index), Some(b'0'..=b'9' | b';' | b':')) {
+                    index += 1;
+                }
+                if bytes.get(index) != Some(&b'm') {
+                    return Err(disallowed_control_error());
+                }
+                index += 1;
+                continue;
+            }
+            if bytes.get(index + 1) == Some(&b']')
+                && bytes.get(index + 2) == Some(&b'8')
+                && bytes.get(index + 3) == Some(&b';')
+                && bytes.get(index + 4) == Some(&b';')
+            {
+                index += 5;
+                let mut terminated = false;
+                while index < bytes.len() {
+                    if bytes[index] == 0x07 {
+                        index += 1;
+                        terminated = true;
+                        break;
+                    }
+                    if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                        index += 2;
+                        terminated = true;
+                        break;
+                    }
+                    if bytes[index] < 0x20 || bytes[index] == 0x7f {
+                        return Err(disallowed_control_error());
+                    }
+                    index += 1;
+                }
+                if !terminated {
+                    return Err(disallowed_control_error());
+                }
+                continue;
+            }
+            return Err(disallowed_control_error());
+        }
+        if byte == 0x7f
+            || (byte < 0x20 && !matches!(byte, 0x00 | b'\n' | b'\t' | 0x0c | 0x08))
+            || (byte == 0x1b && !ansi)
+        {
+            return Err(disallowed_control_error());
+        }
+        if byte.is_ascii() {
+            index += 1;
+        } else {
+            let character = value[index..].chars().next().expect("valid UTF-8 string");
+            if ('\u{80}'..='\u{9f}').contains(&character) {
+                return Err(disallowed_control_error());
+            }
+            index += character.len_utf8();
+        }
+    }
+    Ok(())
+}
+
+fn validate_literal(value: &str) -> io::Result<()> {
+    if value.len() > MAX_RENDER_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "renderer configuration text exceeds 65535 UTF-8 bytes",
+        ));
+    }
+    validate_controls(value, false)
+}
+
+fn disallowed_control_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "render text contains a disallowed terminal control",
+    )
+}
+
+fn invalid_markup(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid Rich markup: {error}"),
+    )
+}
+
+fn downgrade_color_system(
+    ceiling: Option<ColorSystem>,
+    requested: crate::config::ColorSystemMode,
+) -> Option<ColorSystem> {
+    use crate::config::ColorSystemMode;
+
+    let requested = match requested {
+        ColorSystemMode::Auto => return ceiling,
+        ColorSystemMode::None => return None,
+        ColorSystemMode::Standard => ColorSystem::Standard,
+        ColorSystemMode::EightBit => ColorSystem::EightBit,
+        ColorSystemMode::TrueColor => ColorSystem::TrueColor,
+        // Legacy Windows is deliberately outside the generated v1 surface.
+        ColorSystemMode::Windows => ColorSystem::Standard,
+    };
+    match ceiling {
+        None => None,
+        Some(ColorSystem::Standard | ColorSystem::Windows) => Some(ColorSystem::Standard),
+        Some(ColorSystem::EightBit) => Some(match requested {
+            ColorSystem::Standard | ColorSystem::Windows => ColorSystem::Standard,
+            ColorSystem::EightBit | ColorSystem::TrueColor => ColorSystem::EightBit,
+        }),
+        Some(ColorSystem::TrueColor) => Some(match requested {
+            ColorSystem::Windows => ColorSystem::Standard,
+            other => other,
+        }),
+    }
+}
+
 fn collect_param_candidates(value: &str) -> Vec<String> {
     let mut long = Vec::new();
     let mut short = Vec::new();
-    for raw in value.split(|c| c == ',' || c == '/') {
+    for raw in value.split([',', '/']) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -2280,7 +2918,10 @@ mod tests {
     fn test_get_version_output_returns_none_for_no_args() {
         let group = make_versioned_group();
         let result = get_version_output_from_args(&group.command, &[]);
-        assert!(result.is_none(), "empty args must not trigger version output");
+        assert!(
+            result.is_none(),
+            "empty args must not trigger version output"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -2354,8 +2995,9 @@ mod tests {
 
         // Confirm help text renders (the "wrong" path has real content)
         let ctx = ContextBuilder::new().info_name("myapp").build();
-        let help_output =
-            RichHelpRenderer::new(config.clone()).render_group_help(&group, &ctx);
+        let help_output = RichHelpRenderer::new(config.clone())
+            .render_group_help(&group, &ctx)
+            .unwrap();
         assert!(
             help_output.contains("My application"),
             "Help output should contain help text for the control check"
@@ -2372,6 +3014,28 @@ mod tests {
             version_out,
             Some("myapp 2.0.0".to_string()),
             "--version must resolve to the version string, not help"
+        );
+    }
+
+    #[test]
+    fn canonical_color_mode_only_downgrades_the_console_ceiling() {
+        use crate::config::ColorSystemMode;
+
+        assert_eq!(
+            downgrade_color_system(Some(ColorSystem::EightBit), ColorSystemMode::TrueColor),
+            Some(ColorSystem::EightBit)
+        );
+        assert_eq!(
+            downgrade_color_system(Some(ColorSystem::TrueColor), ColorSystemMode::Standard),
+            Some(ColorSystem::Standard)
+        );
+        assert_eq!(
+            downgrade_color_system(None, ColorSystemMode::TrueColor),
+            None
+        );
+        assert_eq!(
+            downgrade_color_system(Some(ColorSystem::TrueColor), ColorSystemMode::None),
+            None
         );
     }
 }

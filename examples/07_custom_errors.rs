@@ -6,7 +6,7 @@ use click::types::PathType;
 use rich_click_rs::{RichHelp, RichHelpConfig};
 use rich_rs::Style;
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cli = Command::new("07_custom_errors")
         .help(
             "My amazing tool does all the things.\n\n\
@@ -41,15 +41,19 @@ specific group subcommands.",
                 .help("Enable debug mode")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .build();
 
     let ctx = ContextBuilder::new().info_name("07_custom_errors").build();
-    let mut cfg = RichHelpConfig::default();
-    cfg.style_errors_suggestion = Style::parse("magenta italic");
-    cfg.errors_suggestion = Some("Try running the '--help' flag for more information.".to_string());
-    cfg.errors_epilogue = Some(
-        "To find out more, visit [link=https://mytool.com]https://mytool.com[/link]".to_string(),
-    );
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    let cfg = RichHelpConfig {
+        style_errors_suggestion: Style::parse("magenta italic"),
+        errors_suggestion: Some("Try running the '--help' flag for more information.".to_string()),
+        errors_epilogue: Some(
+            "To find out more, visit [link=https://mytool.com]https://mytool.com[/link]"
+                .to_string(),
+        ),
+        ..RichHelpConfig::default()
+    };
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
 }

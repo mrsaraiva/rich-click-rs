@@ -10,20 +10,15 @@ use rich_rs::{AlignMethod, ColorSystem, PaddingDimensions, Style};
 
 use crate::theme::{apply_theme, ThemeError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ColorSystemMode {
+    #[default]
     Auto,
     Standard,
     EightBit,
     TrueColor,
     Windows,
     None,
-}
-
-impl Default for ColorSystemMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl ColorSystemMode {
@@ -39,18 +34,13 @@ impl ColorSystemMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TextMarkup {
+    #[default]
     Ansi,
     Rich,
     Markdown,
     None,
-}
-
-impl Default for TextMarkup {
-    fn default() -> Self {
-        TextMarkup::Ansi
-    }
 }
 
 /// Panel configuration for help sections.
@@ -449,7 +439,7 @@ impl Default for RichHelpConfig {
 impl RichHelpConfig {
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<RichHelpConfig> = OnceLock::new();
-        GLOBAL.get_or_init(|| RichHelpConfig::load_from_env())
+        GLOBAL.get_or_init(RichHelpConfig::load_from_env)
     }
 
     pub fn builder() -> RichHelpConfigBuilder {

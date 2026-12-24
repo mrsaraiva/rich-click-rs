@@ -4,7 +4,7 @@ use click::option::OptionBuilder;
 use click::types::Choice;
 use rich_click_rs::{RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cli = Command::new("08_metavars_default")
         .help(
             "My amazing tool does all the things.\n\n\
@@ -21,7 +21,7 @@ specific group subcommands.",
         )
         .option(
             OptionBuilder::new(&["--number"])
-                .type_any(Choice::new([
+                .type_(Choice::new([
                     "one",
                     "two",
                     "three",
@@ -57,12 +57,13 @@ specific group subcommands.",
                 .help("This click choice has loads of options.")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .build();
 
     let ctx = ContextBuilder::new()
         .info_name("08_metavars_default")
         .build();
     let cfg = RichHelpConfig::default();
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
 }

@@ -4,7 +4,7 @@ use click::group::Group;
 use click::option::OptionBuilder;
 use rich_click_rs::{RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let sync = Command::new("sync")
         .short_help("Synchronise all your files between two places. Example command that doesn't do much except print to the terminal.")
         .help("Synchronise all your files between two places.\nExample command that doesn't do much except print to the terminal.")
@@ -19,7 +19,7 @@ fn main() {
         .option(OptionBuilder::new(&["--all"]).flag("true").build())
         .callback(|_ctx| {
             println!("Syncing");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -52,7 +52,7 @@ fn main() {
         )
         .callback(|_ctx| {
             println!("Downloading");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -75,12 +75,13 @@ specific subcommands.",
                 )
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .command(sync)
         .command(download)
         .build();
 
     let ctx = ContextBuilder::new().info_name("01_simple").build();
     let config = RichHelpConfig::default();
-    println!("{}", cli.get_rich_help_with(&ctx, &config));
+    println!("{}", cli.get_rich_help_with(&ctx, &config)?);
+    Ok(())
 }

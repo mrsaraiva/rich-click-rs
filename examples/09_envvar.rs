@@ -4,7 +4,7 @@ use click::group::Group;
 use click::option::OptionBuilder;
 use rich_click_rs::{RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let greet = Command::new("greet")
         .option(
             OptionBuilder::new(&["--username"])
@@ -30,7 +30,7 @@ fn main() {
                 .help("This can be set via env var EMAIL or EMAIL_ADDRESS")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .build();
 
     let cli = Group::new("09_envvar")
@@ -39,11 +39,12 @@ fn main() {
                 .bool_flag()
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .command(greet)
         .build();
 
     let ctx = ContextBuilder::new().info_name("09_envvar").build();
     let config = RichHelpConfig::default();
-    println!("{}", cli.get_rich_help_with(&ctx, &config));
+    println!("{}", cli.get_rich_help_with(&ctx, &config)?);
+    Ok(())
 }

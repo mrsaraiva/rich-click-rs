@@ -3,6 +3,7 @@
 //! Rich help formatting for click-rs using rich-rs renderables.
 
 mod config;
+pub mod generated_config;
 mod render;
 mod rich_main;
 mod testing;
@@ -12,9 +13,15 @@ pub use config::{
     ColorSystemMode, GroupConfig, PanelConfig, RichHelpConfig, RichHelpConfigBuilder, TableConfig,
     TextMarkup,
 };
+pub use generated_config::{
+    ColorTheme, ConfigError, ConfigErrorCode, FormatTheme, Ledger, Patch,
+    RichClickConfigBuilder as CanonicalConfigBuilder, RichClickConfigInput, RichClickConfigLedger,
+    RichClickConfigPatch, RichClickResolvedConfig, ThemePreset,
+};
 pub use render::{
-    main_rich_command, main_rich_command_with_errors, main_rich_group, main_rich_group_with_errors,
-    RichHelp, RichHelpRenderer,
+    main_rich_command, main_rich_command_collection, main_rich_command_collection_with_errors,
+    main_rich_command_with_errors, main_rich_group, main_rich_group_with_errors, RichHelp,
+    RichHelpRenderer,
 };
 pub use rich_main::RichMainExt;
 pub use testing::RichCliRunner;

@@ -4,12 +4,12 @@ use click::group::Group;
 use click::option::OptionBuilder;
 use rich_click_rs::{RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let sync = Command::new("sync")
         .help("Synchronise all your files between two places.")
         .callback(|_ctx| {
             println!("Syncing");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -27,11 +27,12 @@ specific group subcommands.",
                 .default("false")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .command(sync)
         .build();
 
     let ctx = ContextBuilder::new().info_name("02_declarative").build();
     let config = RichHelpConfig::default();
-    println!("{}", cli.get_rich_help_with(&ctx, &config));
+    println!("{}", cli.get_rich_help_with(&ctx, &config)?);
+    Ok(())
 }

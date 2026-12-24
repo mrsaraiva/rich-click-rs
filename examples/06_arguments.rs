@@ -5,7 +5,7 @@ use click::option::OptionBuilder;
 use click::types::{Choice, PathType};
 use rich_click_rs::{RichHelp, RichHelpConfig};
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cli = Command::new("06_arguments")
         .help(
             "My amazing tool does all the things.\n\n\
@@ -52,11 +52,14 @@ specific group subcommands.",
                 .help("Enable debug mode")
                 .build(),
         )
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(click::ClickValue::Null))
         .build();
 
     let ctx = ContextBuilder::new().info_name("06_arguments").build();
-    let mut cfg = RichHelpConfig::default();
-    cfg.show_arguments = Some(true);
-    println!("{}", cli.get_rich_help_with(&ctx, &cfg));
+    let cfg = RichHelpConfig {
+        show_arguments: Some(true),
+        ..RichHelpConfig::default()
+    };
+    println!("{}", cli.get_rich_help_with(&ctx, &cfg)?);
+    Ok(())
 }
