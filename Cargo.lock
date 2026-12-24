@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "click-rs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "click-derive",
@@ -634,7 +634,7 @@ checksum = "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58"
 
 [[package]]
 name = "rich-click-rs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "click-rs",
  "rich-rs",

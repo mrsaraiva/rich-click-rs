@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-23
+
+### Fixed
+- Normalized CRLF line endings in `ffi/header_generation.rs` so Windows CI
+  FFI builds pass header drift verification.
+
 ## [2.0.0] - 2026-12-23
 
 ### Added
